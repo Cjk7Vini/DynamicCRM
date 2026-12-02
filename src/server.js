@@ -6721,6 +6721,19 @@ app.post('/api/belpoging', requireAuth, async (req, res) => {
         `UPDATE public.leads SET funnel_stage = 'intent', status = ${statusSql}, contacted_at = COALESCE(contacted_at, NOW()) WHERE id = $1`,
         [lead_id]
       );
+      // Blijft de lead op Bedenktijd staan, dan zou de 48-uursherinnering uit de mailflow na een
+      // afspraak alsnog uitgaan, terwijl de praktijk al gebeld heeft. Vroeger ging de status hier naar
+      // Benaderd en ging die mail dus niet meer uit; daarom de openstaande herinnering afvinken.
+      if (bedenktijd || keepBedenktijd) {
+        try {
+          await client.query(
+            `UPDATE public.leads SET followup_sent = TRUE
+              WHERE id = $1 AND status = 'Bedenktijd' AND followup_at IS NOT NULL
+                AND (followup_sent IS NULL OR followup_sent = FALSE)`,
+            [lead_id]
+          );
+        } catch (_) { /* kolommen voor de herinnering ontbreken: niets af te vinken */ }
+      }
     });
 
     res.json({ success: true, poging_nummer: pogingNummer });
