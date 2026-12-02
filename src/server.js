@@ -6688,6 +6688,9 @@ app.get('/api/belpogingen', requireAuth, async (req, res) => {
 app.post('/api/belpoging', requireAuth, async (req, res) => {
   try {
     const { lead_id, uitkomst, notitie, volgende_belpoging } = req.body;
+    // Knop "Bedenktijd" in het belpogingenvenster: lead gesproken, wil nog nadenken.
+    // Zet de status op Bedenktijd (geen automatische 48-uursmail; die hoort bij de mailflow).
+    const bedenktijd = req.body && req.body.bedenktijd === true;
     if (!lead_id) return res.status(400).json({ error: 'lead_id ontbreekt' });
 
     // Alleen leads van een praktijk die deze gebruiker mag beheren.
@@ -6708,8 +6711,14 @@ app.post('/api/belpoging', requireAuth, async (req, res) => {
          VALUES ($1, (SELECT praktijk_code FROM leads WHERE id=$1), $2, $3, $4, $5, NOW())`,
         [lead_id, pogingNummer, uitkomst || 'geen_gehoor', notitie || null, volgende_belpoging || null]
       );
+      // Een lead in bedenktijd blijft in bedenktijd bij een volgende poging (tot afspraak, lid
+      // of geen interesse). Oude werking (altijd terug naar Benaderd): BELPOGING_KEEP_BEDENKTIJD=0.
+      const keepBedenktijd = process.env.BELPOGING_KEEP_BEDENKTIJD !== '0';
+      const statusSql = bedenktijd
+        ? `'Bedenktijd'`
+        : (keepBedenktijd ? `CASE WHEN status = 'Bedenktijd' THEN 'Bedenktijd' ELSE 'Benaderd' END` : `'Benaderd'`);
       await client.query(
-        `UPDATE public.leads SET funnel_stage = 'intent', status = 'Benaderd', contacted_at = COALESCE(contacted_at, NOW()) WHERE id = $1`,
+        `UPDATE public.leads SET funnel_stage = 'intent', status = ${statusSql}, contacted_at = COALESCE(contacted_at, NOW()) WHERE id = $1`,
         [lead_id]
       );
     });

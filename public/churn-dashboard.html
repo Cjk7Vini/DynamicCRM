@@ -6342,7 +6342,7 @@
             const pogingen = b.pogingen || [];
             const fmtDt = (dt) => dt ? new Date(dt).toLocaleDateString('nl-NL', {day:'numeric',month:'long',year:'numeric'}) + ' om ' + new Date(dt).toLocaleTimeString('nl-NL', {hour:'2-digit',minute:'2-digit'}) : '-';
 
-            const uitkomstLabel = (u) => u === 'geen_gehoor' ? 'Geen gehoor' : u === 'ingesproken' ? 'Ingesproken' : u === 'verkeerd_moment' ? 'Verkeerd moment' : (u || '-');
+            const uitkomstLabel = (u) => u === 'geen_gehoor' ? 'Geen gehoor' : u === 'ingesproken' ? 'Ingesproken' : u === 'gesproken' ? 'Gesproken' : u === 'verkeerd_moment' ? 'Verkeerd moment' : (u || '-');
             const pogingHistory = pogingen.map(p => `
                 <div style="padding:8px 10px;background:#f9f9fb;border-radius:6px;margin-bottom:6px;font-size:13px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -6371,6 +6371,7 @@
                 <select id="bpUitkomst" style="width:100%;padding:8px 10px;border:1px solid #e4e4e8;border-radius:6px;font-size:13px;font-family:inherit;margin-bottom:12px;">
                     <option value="geen_gehoor">Geen gehoor</option>
                     <option value="ingesproken">Ingesproken</option>
+                    <option value="gesproken">Gesproken</option>
                     <option value="verkeerd_moment">Verkeerd moment</option>
                 </select>
                 <hr style="border:none;border-top:1px solid #f0f0f2;margin:12px 0;">
@@ -6397,6 +6398,7 @@
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <button class="btn btn-primary" onclick="slaaBpOp('${b.id}')">Poging registreren</button>
+                    <button class="btn" style="background:#FEF6E4;color:#8A5A00;border:1px solid #F5DFA8;" onclick="bpBedenktijd('${b.id}')" title="Lead gesproken en wil er nog over nadenken">Bedenktijd</button>
                     <button class="btn" style="background:#FCEBEB;color:#A32D2D;border:1px solid #F7C1C1;" onclick="bpGeenInteresse('${b.id}')">Geen interesse</button>
                     ${parseInt(b.aantal_pogingen) >= 3 ? `<button class="btn" style="color:#9090a8;border-color:#e4e4e8;" onclick="bpVerwijder('${b.id}')">Verwijderen</button>` : ''}
                 </div>`;
@@ -6492,6 +6494,26 @@
                     if (typeof loadDashboardTodo === 'function') loadDashboardTodo();
                 }, 1300);
             } catch(e) { show('Fout: ' + e.message, '#fde8eb', '#b91c1c'); }
+        }
+
+        // Lead gesproken, wil nog nadenken: poging als "Gesproken" (met notitie en eventueel de
+        // volgende belpoging) en de lead op Bedenktijd. Blijft in de belpogingenlijst staan.
+        async function bpBedenktijd(leadId) {
+            const notitie = document.getElementById('bpNotitie').value.trim();
+            const datum = document.getElementById('bpDatum').value;
+            const tijd = document.getElementById('bpTijd').value;
+            const volgende = datum ? new Date(datum + 'T' + (tijd || '09:00')).toISOString() : null;
+            try {
+                const r = await fetch('/api/belpoging', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    body: JSON.stringify({ lead_id: leadId, uitkomst: 'gesproken', notitie, volgende_belpoging: volgende, bedenktijd: true })
+                });
+                const d = await r.json();
+                if (r.ok && d.success) { sluitBpModal(); loadBelpogingen(); }
+                else alert('Fout bij opslaan: ' + (d.error || 'onbekend'));
+            } catch(e) { alert('Fout: ' + e.message); }
         }
 
         async function bpGeenInteresse(leadId) {
