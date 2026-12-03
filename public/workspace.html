@@ -1451,7 +1451,8 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
         <option value="carrousel">Carrousel</option>
       </select>
     </div>
-    <div class="field"><label>Inplannen op (optioneel)</label><input id="pfWhen" type="datetime-local"></div>
+    <div class="field"><label>Inplannen op (optioneel)</label><input id="pfWhen" type="datetime-local">
+      <div id="pfWhenLock" style="display:none;font-size:12px;color:var(--muted);margin-top:6px">Deze post wordt automatisch geplaatst. De datum en tijd wijzigt je marketingteam.</div></div>
     <div class="field" id="pfAssetField"><label>Beeld (afbeelding of video)</label>
       <select id="pfAsset" onchange="updatePfMedia()"><option value="">Geen beeld</option></select>
       <div style="font-size:12px;color:var(--muted);margin-top:6px">De klant ziet dit beeld bij de goedkeuring.</div>
@@ -1464,7 +1465,7 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
       <div id="pfCarousel" style="display:flex;gap:12px 10px;flex-wrap:wrap;padding-top:6px"></div>
       <div id="pfCarouselHint" style="font-size:12px;color:var(--muted);margin-top:6px">Wordt als 1 carousel organisch op Instagram geplaatst.</div>
     </div>
-    <div class="field" style="background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:12px 14px">
+    <div class="field" id="pfAutoField" style="background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:12px 14px">
       <label style="display:flex;align-items:center;gap:9px;cursor:pointer;margin:0">
         <input type="checkbox" id="pfAuto" style="width:auto" onchange="document.getElementById('pfAutoCh').style.display=this.checked?'block':'none'">
         <span>Automatisch publiceren op het geplande tijdstip</span>
@@ -1777,6 +1778,9 @@ async function renderClientHome(clientId,clientName){
 function clientFull(){return !!(ME&&ME.role==='client'&&ME.client_full);}
 // Klant-login: alleen bekijken (geen beheerknoppen, geen normlabels).
 function clientRO(){return !!(ME&&ME.role==='client');}
+// Organische content (posts en bestanden) aanpassen: het team, en een klant-login met de
+// volledige weergave (alleen de eigen klant; publiceren blijft bij het team).
+function canEditContent(){return !!(ME&&(ME.role!=='client'||clientFull()));}
 // Beheerknoppen die een klant-login niet krijgt (de server weigert deze acties ook).
 var RO_FNS=/^\s*(openCampaign|renameCampaign|campStatus|campBudget|openCampLinks|adDelete|adStatus|adsetBudget|adsetDelete|adsetStatus|campaignDelete|campaignPublish|openAddAd|openAsModal|openEditAd|openEtModal)\(/;
 function roStrip(root){
@@ -2720,11 +2724,12 @@ function dTabShow(which){
   if(which==='overview'){loadClientOverview();}
   if(which==='todo'){
     var lg=document.getElementById('todoLegacy'), ar=document.getElementById('agClientRoot');
-    if(ME&&ME.role!=='client'&&CURRENT_CLIENT){ if(lg)lg.style.display='none'; AG.data=null; openAgenda('agClientRoot',CURRENT_CLIENT.id); }
+    // Team, en een klant-login met de volledige weergave: de agenda, vast op deze klant.
+    if(ME&&(ME.role!=='client'||clientFull())&&CURRENT_CLIENT){ if(lg)lg.style.display='none'; AG.data=null; openAgenda('agClientRoot',CURRENT_CLIENT.id); }
     else { if(ar)ar.innerHTML=''; if(lg)lg.style.display=''; loadClientItems('todo'); }
   }
   if(which==='docs'){loadClientItems('document');}
-  if(which==='content'){var cm=(ME&&ME.role!=='client');document.getElementById('newPostBtn').style.display=cm?'':'none';loadPosts();}
+  if(which==='content'){var cm=canEditContent();document.getElementById('newPostBtn').style.display=cm?'':'none';loadPosts();}
   if(which==='assets'){var ub=document.getElementById('uploadBtn');if(ub)ub.style.display='';loadAssets();}
 }
 
@@ -2928,12 +2933,18 @@ function agQuick(day){
   inp.onblur=function(){if(!inp.disabled&&!inp.value.trim())agRender();};
 }
 // ---- venster: nieuwe taak / bewerken ----
-function agFillSelects(clientVal,assigneeVal){
+function agFillSelects(clientVal,assigneeVal,assigneeName){
   var cs=document.getElementById('agClient');
   cs.innerHTML='<option value="intern">Intern (geen klant)</option>'+AG.clients.map(function(c){return '<option value="'+c.id+'">'+esc(c.name)+'</option>';}).join('');
   cs.value=clientVal!=null&&clientVal!==''?String(clientVal):'intern';
   cs.disabled=!!AG.fixed;
-  document.getElementById('agAssignee').innerHTML=memberOptions(assigneeVal==null?'':assigneeVal);
+  var asg=document.getElementById('agAssignee');
+  asg.innerHTML=memberOptions(assigneeVal==null?'':assigneeVal);
+  // Staat er iemand op die niet in de lijst staat (bijv. een klant-login), laat die dan staan;
+  // anders zou opslaan de toewijzing wissen.
+  if(assigneeVal!=null&&assigneeVal!==''&&asg.value!==String(assigneeVal)&&assigneeName){
+    var o=document.createElement('option'); o.value=String(assigneeVal); o.textContent=String(assigneeName); asg.appendChild(o); asg.value=String(assigneeVal);
+  }
   var cats=(AG.data&&AG.data.categories)||null, cw=document.getElementById('agCatWrap');
   if(cw)cw.style.display=cats?'':'none';
   document.getElementById('agCat').innerHTML='<option value="">Geen categorie</option>'+(cats||[]).map(function(c){return '<option value="'+c.id+'">'+esc(c.name)+'</option>';}).join('');
@@ -2968,7 +2979,7 @@ async function agEdit(id){
   var rec=!!(it.virtual||it.series_id);
   document.getElementById('agModalTitle').textContent=rec?'Terugkerende taak':'Taak bewerken';
   document.getElementById('agTitle').value=it.title||'';
-  agFillSelects(it.client_id,it.assignee_account_id);
+  agFillSelects(it.client_id,it.assignee_account_id,it.assignee_name);
   document.getElementById('agDate').value=it.planned_date||'';
   document.getElementById('agTime').value=it.planned_time||'';
   document.getElementById('agDur').value=it.duration_min?String(it.duration_min):'';
@@ -3324,7 +3335,7 @@ async function loadAssets(){
       body.innerHTML='<div class="empty"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg><h4>Nog geen beeldmateriaal</h4><p>'+emptyTxt+'</p><button class="btn btn-primary" onclick="document.getElementById(\'assetInput\').click()">+ Uploaden</button></div>';
       return;
     }
-    var canManage=ME.role!=='client';
+    var canManage=canEditContent(); // klant-login met volledige weergave mag eigen bestanden verwijderen
     body.innerHTML='<div class="asset-grid">'+d.assets.map(function(a){
       var url=(a.provider==='cloudinary'&&a.url)?a.url:('/api/mkt/assets/'+a.id);
       var del=canManage?('<button class="icon-btn del" title="Verwijderen" onclick="delAsset('+a.id+')"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg></button>'):'';
@@ -5541,8 +5552,9 @@ function commentChip(p){
 var PF_LABELS=[];
 function renderPfLabels(){
   var box=document.getElementById('pfLabels'); if(!box)return;
-  var chips=allLabelDefs().map(function(d){var on=PF_LABELS.indexOf(d.k)>=0;var del=d.custom?(' <span onclick="event.stopPropagation();deleteCustomLabel('+d.id+')" title="Label verwijderen" style="margin-left:4px;opacity:.8">&times;</span>'):'';return '<button type="button" onclick="togglePfLabel(\''+d.k+'\')" style="font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;cursor:pointer;border:1px solid '+d.c+';background:'+(on?d.c:'transparent')+';color:'+(on?'#fff':d.c)+'">'+esc(d.l)+del+'</button>';}).join('');
-  box.innerHTML=chips+'<button type="button" onclick="createCustomLabel()" style="font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;cursor:pointer;border:1px dashed var(--muted);background:transparent;color:var(--muted)">+ Nieuw label</button>';
+  var team=!clientRO(); // labels aanmaken en verwijderen blijft bij het team
+  var chips=allLabelDefs().map(function(d){var on=PF_LABELS.indexOf(d.k)>=0;var del=(d.custom&&team)?(' <span onclick="event.stopPropagation();deleteCustomLabel('+d.id+')" title="Label verwijderen" style="margin-left:4px;opacity:.8">&times;</span>'):'';return '<button type="button" onclick="togglePfLabel(\''+d.k+'\')" style="font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;cursor:pointer;border:1px solid '+d.c+';background:'+(on?d.c:'transparent')+';color:'+(on?'#fff':d.c)+'">'+esc(d.l)+del+'</button>';}).join('');
+  box.innerHTML=chips+(team?'<button type="button" onclick="createCustomLabel()" style="font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;cursor:pointer;border:1px dashed var(--muted);background:transparent;color:var(--muted)">+ Nieuw label</button>':'');
 }
 function togglePfLabel(k){var i=PF_LABELS.indexOf(k);if(i>=0)PF_LABELS.splice(i,1);else PF_LABELS.push(k);renderPfLabels();}
 // Omslagkleur van een kaart (zoals de Trello-cover). Hergebruikt COL_PRESETS.
@@ -5715,8 +5727,8 @@ function boardCard(p,canManage){
   var when=p.scheduled_at?('<div style="font-size:11px;color:var(--muted);margin-top:5px">'+esc(fmtWhen(p.scheduled_at))+'</div>'):'';
   var acts=canManage?('<div class="post-acts" style="margin-top:8px;display:flex;gap:4px" onclick="event.stopPropagation()">'+
       '<button class="icon-btn" title="Bewerken" onclick=\'openEditPost('+p.id+')\'><svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 013 3L12 15l-4 1 1-4z"/></svg></button>'+
-      ((p.approval==='none')?('<button class="icon-btn" title="Ter goedkeuring sturen" onclick="setApproval('+p.id+',\'pending\')"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></button>'):'')+
-      '<button class="icon-btn" title="Publiceren" onclick="openPublish('+p.id+')"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>'+
+      ((p.approval==='none'&&!clientRO())?('<button class="icon-btn" title="Ter goedkeuring sturen" onclick="setApproval('+p.id+',\'pending\')"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></button>'):'')+
+      (clientRO()?'':'<button class="icon-btn" title="Publiceren" onclick="openPublish('+p.id+')"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>')+
       '<button class="icon-btn del" title="Verwijderen" onclick="delPost('+p.id+')"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg></button>'+
     '</div>'):'';
   var chan='<span class="status '+esc(p.status)+'" style="font-size:10px">'+esc(POST_CHAN_LABEL[p.channel]||p.channel)+'</span>';
@@ -5772,7 +5784,8 @@ function postWeekDate(p){var v=p.scheduled_at||p.published_at||p.ig_published_at
 // Kolomkleur als lichte tint over de hele kolom (#RRGGBB, anders de standaard).
 function colTint(hex,a,fallback){var m=/^#([0-9a-fA-F]{6})$/.exec(String(hex||''));if(!m)return fallback;var n=parseInt(m[1],16);return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')';}
 function renderBoard(posts){
-  var canManage=ME.role!=='client';
+  var canManage=canEditContent(); // kaarten maken, openen, slepen
+  var isTeam=ME.role!=='client'; // kolommen beheren blijft bij het team
   var bar;
   if(_BOARD_MONTH===null){
     bar='<div class="card" style="margin-bottom:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span style="font-size:13px;color:var(--muted)">Alle maanden</span><button class="btn btn-ghost" style="padding:6px 12px;font-size:12.5px" onclick="boardShift(0)">Plan per maand</button></div>';
@@ -5796,7 +5809,7 @@ function renderBoard(posts){
   // Posts waarvan de kolom is verwijderd (status hoort bij geen enkele kolom en is
   // niet 'published') tonen we in de eerste kolom, zodat ze nooit verdwijnen.
   var orphans=shown.filter(function(p){return p.status!=='published'&&!keys[p.status];});
-  var canEditCols=canManage&&BOARD_COLS_CUSTOM;
+  var canEditCols=isTeam&&BOARD_COLS_CUSTOM;
   var kb='<div class="kanban" style="display:flex;gap:12px;overflow-x:auto;padding-bottom:10px;align-items:flex-start">'+cols.map(function(c,ci){
     var key=c.key,label=c.label;
     var items=shown.filter(function(p){
@@ -5832,7 +5845,7 @@ function pubShift(delta){
 function pubAllMonths(){_PUB_MONTH=null;renderContentView();}
 function renderPublished(posts){
   var pub=posts.filter(function(p){return p.status==='published';});
-  var canManage=ME.role!=='client';
+  var canManage=canEditContent();
   var bar;
   if(_PUB_MONTH===null){
     bar='<div class="card" style="margin-bottom:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span style="font-size:13px;color:var(--muted)">Alle maanden</span><button class="btn btn-ghost" style="padding:6px 12px;font-size:12.5px" onclick="pubShift(0)">Filter op maand</button></div>';
@@ -5886,7 +5899,8 @@ function renderCalendar(posts){
   return '<div class="card">'+head+grid+'<div style="font-size:12px;color:var(--muted);margin-top:10px">Alleen posts met een ingeplande datum staan in de kalender. Sleep in de Planning een post naar "Ingepland" en zet een datum via Bewerken.</div></div>';
 }
 function renderList(posts){
-  var canManage=ME.role!=='client';
+  var canManage=canEditContent();
+  var isTeam=ME.role!=='client'; // goedkeuring sturen en publiceren blijven bij het team
   return '<div class="post-list">'+posts.map(function(p){
       var when=p.scheduled_at?('<span class="when">'+esc(fmtWhen(p.scheduled_at))+'</span>'):'';
       var appBadge=approvalBadge(p.approval);
@@ -5894,11 +5908,11 @@ function renderList(posts){
       if(p.published_at){autoBadge='<span class="status published">Auto-gepubliceerd</span>';}
       else if(p.auto_publish){autoBadge=rdyNeeded(p)?rdyHtml(p):'<span class="status scheduled">Auto: '+esc(rdyChan(p))+'</span>';}
       var appBtn='';
-      if(canManage){
+      if(isTeam){
         if(p.approval==='none'){appBtn='<button class="icon-btn" title="Ter goedkeuring sturen" onclick="setApproval('+p.id+',\'pending\')"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></button>';}
         else if(p.approval==='pending'){appBtn='<button class="icon-btn" title="Goedkeuring intrekken" onclick="setApproval('+p.id+',\'none\')"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 019-9 9.75 9.75 0 016.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>';}
       }
-      var pubBtn=canManage?('<button class="icon-btn" title="Publiceren" onclick="openPublish('+p.id+')"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>'):'';
+      var pubBtn=isTeam?('<button class="icon-btn" title="Publiceren" onclick="openPublish('+p.id+')"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>'):'';
       var acts=canManage?('<div class="post-acts">'+appBtn+pubBtn+
         '<button class="icon-btn" title="Bewerken" onclick=\'openEditPost('+p.id+')\'><svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 013 3L12 15l-4 1 1-4z"/></svg></button>'+
         '<button class="icon-btn del" title="Verwijderen" onclick="delPost('+p.id+')"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg></button>'+
@@ -6120,7 +6134,7 @@ function openNewPost(){
   var pa=document.getElementById('pfActivity');if(pa)pa.innerHTML='';
   PF_BLOCKS=[{type:'media'},{type:'text',text:''}];
   document.getElementById('pfCommentsWrap').style.display='none';
-  PF_REEL_COVER='';fillPostAssetSelect('');pfTypeChanged();
+  PF_REEL_COVER='';fillPostAssetSelect('');pfTypeChanged();pfApplyClientRules(null);
   document.getElementById('postModal').classList.add('open');document.getElementById('pfTitle').focus();
 }
 function openEditPost(id){
@@ -6144,11 +6158,22 @@ function openEditPost(id){
     document.getElementById('pfCommentsWrap').style.display='block';
     loadContentComments(p.id);
     loadPostActivity(p.id);
-    PF_REEL_COVER=(p.reel_cover_asset_id!=null)?String(p.reel_cover_asset_id):'';fillPostAssetSelect(p.asset_id||'');pfTypeChanged();
+    PF_REEL_COVER=(p.reel_cover_asset_id!=null)?String(p.reel_cover_asset_id):'';fillPostAssetSelect(p.asset_id||'');pfTypeChanged();pfApplyClientRules(p);
     document.getElementById('postModal').classList.add('open');document.getElementById('pfTitle').focus();
   });
 }
 function closePost(){document.getElementById('postModal').classList.remove('open');}
+// Klant-login in het postvenster: geen automatisch publiceren of kanaalkeuze, en de tijd van
+// een post die automatisch geplaatst gaat worden staat vast (de server weigert die ook).
+function pfApplyClientRules(p){
+  var cl=clientRO();
+  var af=document.getElementById('pfAutoField'); if(af)af.style.display=cl?'none':'';
+  var lock=!!(cl&&p&&p.auto_publish&&!p.published_at);
+  var w=document.getElementById('pfWhen'); if(w)w.disabled=lock;
+  var h=document.getElementById('pfWhenLock'); if(h)h.style.display=lock?'':'none';
+  // Mag deze gebruiker niet bewerken (klant-login zonder volledige weergave), dan geen Opslaan.
+  var sb=document.getElementById('pfSaveBtn'); if(sb)sb.style.display=canEditContent()?'':'none';
+}
 // Opslaan en daarna het publiceervenster openen voor deze post.
 async function pfPublishNow(){
   var id=EDIT_POST&&EDIT_POST.id; if(!id)return;
@@ -6165,6 +6190,7 @@ async function savePost(){
   if(!title){showMsg('postMsg',false,'Titel is verplicht.');return;}
   var when=document.getElementById('pfWhen').value;
   var auto=document.getElementById('pfAuto').checked;
+  if(clientRO())auto=false; // automatisch publiceren is voor het team
   var bodyText=PF_BLOCKS.filter(function(b){return b.type==='text'&&b.text&&b.text.trim();}).map(function(b){return b.text.trim();}).join('\n\n');
   var payload={title:title,body:bodyText,blocks:PF_BLOCKS,channel:document.getElementById('pfChannel').value,status:document.getElementById('pfStatus').value,post_type:document.getElementById('pfType').value,scheduled_at:when?new Date(when).toISOString():'',asset_id:document.getElementById('pfAsset').value||'',auto_publish:auto,publish_channel:document.getElementById('pfPublishChannel').value,labels:PF_LABELS,assignees:PF_ASSIGNEES,checklist:PF_CHECKLIST,carousel_asset_ids:((document.getElementById('pfType').value==='carrousel'||document.getElementById('pfType').value==='storyreeks')?PF_CAROUSEL:[]),cover_color:PF_COVER};
   // Story-reeks: altijd Instagram; automatisch plaatsen vraagt minimaal 2 bestanden.
@@ -6178,6 +6204,12 @@ async function savePost(){
   var reelCover=null;
   if(POST_REEL_COVER){var _rc=document.getElementById('pfReelCover');reelCover=(document.getElementById('pfType').value==='reel'&&_rc)?(_rc.value||''):'';payload.reel_cover_asset_id=reelCover;}
   if(auto&&!when){showMsg('postMsg',false,'Kies een datum/tijd om automatisch te publiceren.');return;}
+  // Klant-login: publiceren (automatisch, kanaal) niet meesturen, en de tijd van een post die
+  // automatisch geplaatst gaat worden ook niet.
+  if(clientRO()){
+    delete payload.auto_publish; delete payload.publish_channel;
+    if(EDIT_POST&&EDIT_POST.auto_publish&&!EDIT_POST.published_at)delete payload.scheduled_at;
+  }
   btn.disabled=true; btn.textContent='Bezig...';
   try{
     var url=EDIT_POST?('/api/mkt/posts/'+EDIT_POST.id):('/api/mkt/clients/'+CURRENT_CLIENT.id+'/posts');

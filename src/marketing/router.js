@@ -908,6 +908,25 @@ async function clientOwnsCampaign(wsId, clientId, campaignId) {
     return !!row;
   } catch (_) { return false; }
 }
+// Stap 2: een klant-login mag de organische content (posts en bestanden) van de eigen klant
+// aanpassen, alleen met de volledige weergave aan. Publiceren blijft bij het team.
+function mktMayEditContent(req, clientId) {
+  if (!mktClientLocked(req)) return mktCanManage(req);
+  return clientFullOn() && mktClientAllowed(req, clientId);
+}
+// Toewijzen door een klant-login: alleen teamleden (afspraak), plus wie er al op stond (die
+// blijven staan, anders verdwijnen ze bij elke keer opslaan).
+async function clientAssignees(wsId, input, keepIds) {
+  if (!Array.isArray(input) || !input.length) return [];
+  const ids = [...new Set(input.map((x) => parseInt(x, 10)).filter(Number.isInteger))];
+  if (!ids.length) return [];
+  const keep = new Set((keepIds || []).map((x) => parseInt(x, 10)).filter(Number.isInteger));
+  const rows = await withReadConnection(async (c) => (await c.query(
+    "SELECT id, role FROM marketing.accounts WHERE workspace_id=$1 AND id = ANY($2::int[])", [wsId, ids]
+  )).rows);
+  const ok = new Set(rows.filter((r) => r.role !== 'client' || keep.has(r.id)).map((r) => r.id));
+  return ids.filter((x) => ok.has(x));
+}
 const CLIENT_AI_LIMIT_MSG = 'Je hebt vandaag het maximum van 5 analyses bereikt. Morgen kan het weer.';
 // Voor de AI-analyses: team altijd door; klant-login alleen bij de eigen klant, met de volledige
 // weergave aan en binnen de daglimiet. Een analyse die mislukt (status 400 of hoger) telt niet mee.
@@ -1757,7 +1776,8 @@ router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req,
 // Nieuwe post aanmaken voor een klant.
 router.post('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
   try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    if (!mktMayEditContent(req, req.params.clientId)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    const isClient = mktClientLocked(req); // klant-login: geen automatisch publiceren of kanaalkeuze
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -1780,10 +1800,12 @@ router.post('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => 
       )).rows[0]);
       if (ok) assetId = ok.id;
     }
-    const autoPub = auto_publish === true && !!when;
-    const pubCh = await normalizePublishChannel(publish_channel);
+    const autoPub = !isClient && auto_publish === true && !!when;
+    const pubCh = await normalizePublishChannel(isClient ? undefined : publish_channel);
     const extras = await postExtrasAvailable();
-    const assignees = extras ? await sanitizeAssignees(wsId, req.body && req.body.assignees) : [];
+    const assignees = extras
+      ? (isClient ? await clientAssignees(wsId, req.body && req.body.assignees, []) : await sanitizeAssignees(wsId, req.body && req.body.assignees))
+      : [];
     const checklist = extras ? (sanitizeChecklist(req.body && req.body.checklist) || []) : [];
     const row = await withWriteConnection(async (c) => (await c.query(
       extras
@@ -1833,10 +1855,33 @@ router.post('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => 
 // Post bijwerken (titel, tekst, kanaal, status, planning).
 router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
   try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    const isClient = mktClientLocked(req);
+    if (isClient ? !clientFullOn() : !mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
     const wsId = req.session.mkt.workspaceId;
-    const b = req.body || {};
+    const b = { ...(req.body || {}) };
     const extras = await postExtrasAvailable();
+    // Klant-login: alleen posts van de eigen klant. Publiceren (automatisch, kanaal) en
+    // "ter goedkeuring" blijven bij het team; die velden worden genegeerd.
+    let clientPost = null;
+    if (isClient) {
+      clientPost = await withReadConnection(async (c) => (await c.query(
+        `SELECT id, auto_publish, published_at, scheduled_at${extras ? ', assignees' : ''}
+           FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
+        [req.params.id, wsId, mktLockedClientId(req)]
+      )).rows[0]);
+      if (!clientPost) return res.status(404).json({ error: 'Post niet gevonden' });
+      delete b.auto_publish; delete b.publish_channel; delete b.approval;
+      // De tijd van een post die automatisch geplaatst gaat worden, verzet alleen het team
+      // (anders plaatst de planner hem op een ander moment, of meteen bij een tijd in het verleden).
+      if (b.scheduled_at !== undefined && clientPost.auto_publish && !clientPost.published_at) {
+        const nw = (b.scheduled_at === '' || b.scheduled_at === null) ? null : new Date(b.scheduled_at);
+        // Op hele minuten vergelijken (het datumveld in de workspace kent geen seconden).
+        const oldT = clientPost.scheduled_at ? Math.floor(new Date(clientPost.scheduled_at).getTime() / 60000) : null;
+        const newT = (nw && !isNaN(nw.getTime())) ? Math.floor(nw.getTime() / 60000) : null;
+        if (newT !== oldT) return res.status(403).json({ error: 'Deze post wordt automatisch geplaatst. Vraag je marketingteam om de datum of tijd te wijzigen.' });
+        delete b.scheduled_at;
+      }
+    }
     // Oude status onthouden om een verplaatsing in het activiteiten-log te zetten.
     let oldStatus = null;
     if (b.status !== undefined) {
@@ -1902,7 +1947,10 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
         }
       }
     }
-    if (extras && b.assignees !== undefined) { const a = await sanitizeAssignees(wsId, b.assignees); sets.push(`assignees=$${i++}`); vals.push(a); }
+    if (extras && b.assignees !== undefined) {
+      const a = isClient ? await clientAssignees(wsId, b.assignees, clientPost.assignees) : await sanitizeAssignees(wsId, b.assignees);
+      sets.push(`assignees=$${i++}`); vals.push(a);
+    }
     if (extras && b.checklist !== undefined) { const cl = sanitizeChecklist(b.checklist) || []; sets.push(`checklist=$${i++}::jsonb`); vals.push(JSON.stringify(cl)); }
     // Marketeer mag alleen 'ter goedkeuring' zetten of intrekken; goedkeuren doet de klant via de portal.
     if (b.approval !== undefined && (b.approval === 'pending' || b.approval === 'none')) {
@@ -1967,9 +2015,12 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
     if (!sets.length) return res.status(400).json({ error: 'Niets om bij te werken' });
     sets.push(`updated_at=now()`);
     vals.push(req.params.id, wsId);
+    let clientCond = '';
+    // Parameters: id=$i, werkplek=$i+1, klant=$i+2.
+    if (isClient) { vals.push(mktLockedClientId(req)); clientCond = ` AND client_id=$${i + 2}`; }
     const row = await withWriteConnection(async (c) => (await c.query(
       `UPDATE marketing.content_posts SET ${sets.join(', ')}
-        WHERE id=$${i++} AND workspace_id=$${i}
+        WHERE id=$${i++} AND workspace_id=$${i}${clientCond}
        RETURNING id, client_id, title, body, channel, status, scheduled_at, asset_id, auto_publish, publish_channel, published_at, publish_error, approval, approval_note, approval_at, created_at, updated_at${extras ? ', assignees, checklist' : ''}`, vals
     )).rows[0]);
     if (!row) return res.status(404).json({ error: 'Post niet gevonden' });
@@ -1983,10 +2034,14 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
 // Post verwijderen.
 router.delete('/api/mkt/posts/:id', requireMkt, async (req, res) => {
   try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    const isClient = mktClientLocked(req);
+    if (isClient ? !clientFullOn() : !mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    // Klant-login: alleen posts van de eigen klant.
     const done = await withWriteConnection(async (c) => (await c.query(
-      `DELETE FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2 RETURNING id`,
-      [req.params.id, req.session.mkt.workspaceId]
+      isClient
+        ? `DELETE FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2 AND client_id=$3 RETURNING id`
+        : `DELETE FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2 RETURNING id`,
+      isClient ? [req.params.id, req.session.mkt.workspaceId, mktLockedClientId(req)] : [req.params.id, req.session.mkt.workspaceId]
     )).rows[0]);
     if (!done) return res.status(404).json({ error: 'Post niet gevonden' });
     res.json({ success: true });
@@ -2016,7 +2071,7 @@ router.get('/api/mkt/clients/:clientId/posts/:postId/activity', requireMkt, asyn
 // Ontvangt de volledige volgorde van post-ids van een kolom en zet board_position.
 router.post('/api/mkt/clients/:clientId/posts/reorder', requireMkt, async (req, res) => {
   try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    if (!mktMayEditContent(req, req.params.clientId)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -2417,6 +2472,14 @@ function agSql(cats) {
 async function agFilter(req, q) {
   const wsId = req.session.mkt.workspaceId;
   const f = { wsId, client: 'all', mine: null };
+  // Klant-login: altijd vast op de eigen klant (nooit 'all' of 'intern').
+  if (mktClientLocked(req)) {
+    const own = await clientInWorkspace(mktLockedClientId(req), wsId);
+    if (!own) return { error: 'Klant niet gevonden' };
+    f.client = own;
+    if (String(q.mine || '') === '1' && req.session.mkt.accountId) f.mine = req.session.mkt.accountId;
+    return f;
+  }
   const cq = String(q.client || 'all');
   if (cq === 'intern') f.client = 'intern';
   else if (cq !== 'all' && cq !== '') {
@@ -2514,8 +2577,15 @@ async function agBuild(f, from, to, opts = {}) {
   });
 }
 function agGuard(req, res) {
-  if (mktClientLocked(req)) { res.status(403).json({ error: 'De agenda is alleen voor het team' }); return false; }
+  // Klant-login: alleen met de volledige weergave (MKT_CLIENT_FULL), en dan vast op de eigen klant
+  // (agFilter, agFields en de controles per taak hieronder).
+  if (mktClientLocked(req) && !clientFullOn()) { res.status(403).json({ error: 'De agenda is alleen voor het team' }); return false; }
   return true;
+}
+// Klant-login: hoort deze taak (rij in client_items) bij de eigen klant? Team: altijd ja.
+function agOwnRow(req, row) {
+  if (!mktClientLocked(req)) return true;
+  return !!row && row.client_id != null && String(row.client_id) === String(mktLockedClientId(req));
 }
 router.get('/api/mkt/agenda', requireMkt, async (req, res) => {
   try {
@@ -2531,8 +2601,10 @@ router.get('/api/mkt/agenda', requireMkt, async (req, res) => {
     if (f.error) return res.status(404).json({ error: f.error });
     const data = await agBuild(f, from, to, { withOverdue: true, withUnplanned: true });
     const wsId = req.session.mkt.workspaceId;
+    const lockC = mktClientLocked(req) ? f.client : null; // klant-login: alleen de eigen klant
     const clients = await withReadConnection(async (c) => (await c.query(
-      'SELECT id, name, brand_color FROM marketing.clients WHERE workspace_id=$1 AND archived=false ORDER BY name ASC', [wsId]
+      `SELECT id, name, brand_color FROM marketing.clients WHERE workspace_id=$1 AND archived=false${lockC ? ' AND id=$2' : ''} ORDER BY name ASC`,
+      lockC ? [wsId, lockC] : [wsId]
     )).rows);
     const categories = (await agCatsAvailable()) ? await withReadConnection(async (c) => (await c.query(
       'SELECT id, name, color FROM marketing.agenda_categories WHERE workspace_id=$1 ORDER BY position ASC, id ASC', [wsId]
@@ -2555,6 +2627,12 @@ router.get('/api/mkt/agenda/today', requireMkt, async (req, res) => {
       if (pinned != null && !(await clientInWorkspace(pinned, wsId))) pinned = null;
     } catch (_) { pinned = null; }
     const f = { wsId, client: pinned != null ? pinned : 'all', mine: null };
+    // Klant-login: alleen de eigen klant, nooit de vastgezette klant van het team.
+    if (mktClientLocked(req)) {
+      const own = await clientInWorkspace(mktLockedClientId(req), wsId);
+      if (!own) return res.status(404).json({ error: 'Klant niet gevonden' });
+      f.client = own; pinned = null;
+    }
     // Een teamlid ziet de eigen taken en de taken die nog van niemand zijn; de platform-admin alles.
     if (req.session.mkt.accountId) f.meOrOpen = req.session.mkt.accountId;
     const today = agToday();
@@ -2563,17 +2641,24 @@ router.get('/api/mkt/agenda/today', requireMkt, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // Velden van een taak uit het verzoek halen en controleren.
-async function agFields(req, b, partial) {
+async function agFields(req, b, partial, keepAssignee) {
   const wsId = req.session.mkt.workspaceId;
   const v = {};
+  const isClient = mktClientLocked(req);
   if (!partial || b.title !== undefined) {
     const t = String(b.title || '').trim();
     if (!t) return { error: 'Wat moet er gebeuren? Vul een taaknaam in.' };
     v.title = t.slice(0, 500);
   }
   if (b.client_id !== undefined) {
-    if (b.client_id === null || b.client_id === '' || b.client_id === 'intern') v.client_id = null;
-    else { const ok = await clientInWorkspace(b.client_id, wsId); if (!ok) return { error: 'Klant niet gevonden' }; v.client_id = ok; }
+    if (b.client_id === null || b.client_id === '' || b.client_id === 'intern') {
+      if (isClient) return { error: 'Een taak hoort altijd bij je eigen klant.' };
+      v.client_id = null;
+    } else {
+      const ok = await clientInWorkspace(b.client_id, wsId); if (!ok) return { error: 'Klant niet gevonden' };
+      if (isClient && String(ok) !== String(mktLockedClientId(req))) return { error: 'Klant niet gevonden' };
+      v.client_id = ok;
+    }
   }
   if (b.planned_date !== undefined) { if (b.planned_date && !validateDueDate(b.planned_date)) return { error: 'Ongeldige datum' }; v.planned_date = validateDueDate(b.planned_date); }
   if (b.due_date !== undefined) { if (b.due_date && !validateDueDate(b.due_date)) return { error: 'Ongeldige deadline' }; v.due_date = validateDueDate(b.due_date); }
@@ -2581,7 +2666,11 @@ async function agFields(req, b, partial) {
   if (b.duration_min !== undefined) v.duration_min = agDuration(b.duration_min);
   if (b.priority !== undefined) { if (!AG_PRIO.includes(b.priority)) return { error: 'Ongeldige prioriteit' }; v.priority = b.priority; }
   if (b.item_type !== undefined) { if (!AG_TYPES.includes(b.item_type)) return { error: 'Ongeldig type' }; v.item_type = b.item_type; }
-  if (b.assignee_account_id !== undefined) v.assignee_account_id = await validateAssignee(wsId, b.assignee_account_id);
+  if (b.assignee_account_id !== undefined) {
+    // Klant-login kiest alleen het team; wie er al op stond blijft staan.
+    if (isClient && keepAssignee != null && String(b.assignee_account_id) === String(keepAssignee)) v.assignee_account_id = keepAssignee;
+    else v.assignee_account_id = await validateAssignee(wsId, b.assignee_account_id, !isClient);
+  }
   if (b.url !== undefined) { let u = String(b.url || '').trim().slice(0, 2000); if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u; v.url = u || null; }
   if (b.done !== undefined) v.done = b.done === true;
   if (b.recur !== undefined) { if (b.recur && !AG_RECUR.includes(b.recur)) return { error: 'Ongeldige herhaling' }; v.recur = b.recur || null; }
@@ -2607,6 +2696,12 @@ router.post('/api/mkt/agenda/items', requireMkt, async (req, res) => {
     const r = await agFields(req, b, false);
     if (r.error) return res.status(400).json({ error: r.error });
     const v = r.v;
+    // Klant-login: de taak hoort altijd bij de eigen klant.
+    if (mktClientLocked(req)) {
+      const own = await clientInWorkspace(mktLockedClientId(req), req.session.mkt.workspaceId);
+      if (!own) return res.status(404).json({ error: 'Klant niet gevonden' });
+      v.client_id = own;
+    }
     if (v.recur && !v.planned_date) return res.status(400).json({ error: 'Een terugkerende taak heeft een startdatum nodig' });
     const wsId = req.session.mkt.workspaceId;
     const row = await withWriteConnection(async (c) => {
@@ -2632,10 +2727,10 @@ router.patch('/api/mkt/agenda/items/:id', requireMkt, async (req, res) => {
     if (!(await agendaAvailable())) return res.status(503).json({ error: 'De agenda is nog niet ingeschakeld (migratie 030).' });
     const wsId = req.session.mkt.workspaceId;
     const cur = await withReadConnection(async (c) => (await c.query(
-      "SELECT id, kind FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind IN ('todo','todo_series')", [req.params.id, wsId]
+      "SELECT id, kind, client_id, assignee_account_id FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind IN ('todo','todo_series')", [req.params.id, wsId]
     )).rows[0]);
-    if (!cur) return res.status(404).json({ error: 'Taak niet gevonden' });
-    const r = await agFields(req, req.body || {}, true);
+    if (!cur || !agOwnRow(req, cur)) return res.status(404).json({ error: 'Taak niet gevonden' });
+    const r = await agFields(req, req.body || {}, true, cur.assignee_account_id);
     if (r.error) return res.status(400).json({ error: r.error });
     const v = r.v;
     if (cur.kind === 'todo') { delete v.recur; delete v.recur_until; }
@@ -2666,12 +2761,12 @@ router.post('/api/mkt/agenda/series/:id/occurrence', requireMkt, async (req, res
               to_char(planned_date,'YYYY-MM-DD') AS planned_date, recur, to_char(recur_until,'YYYY-MM-DD') AS recur_until
          FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind='todo_series'`, [req.params.id, wsId]
     )).rows[0]);
-    if (!s) return res.status(404).json({ error: 'Reeks niet gevonden' });
+    if (!s || !agOwnRow(req, s)) return res.status(404).json({ error: 'Reeks niet gevonden' });
     if (!agOccurrences(s.planned_date, s.recur, s.recur_until, occ, occ).includes(occ)) return res.status(400).json({ error: 'Deze datum hoort niet bij de reeks' });
     const action = b.action === 'skip' ? 'skip' : 'update';
     let v = {};
     if (action === 'update') {
-      const r = await agFields(req, b.changes || {}, true);
+      const r = await agFields(req, b.changes || {}, true, s.assignee_account_id);
       if (r.error) return res.status(400).json({ error: r.error });
       v = r.v; delete v.recur; delete v.recur_until;
     }
@@ -2770,10 +2865,11 @@ router.get('/api/mkt/agenda/series/:id', requireMkt, async (req, res) => {
     if (!agGuard(req, res)) return;
     if (!(await agendaAvailable())) return res.status(503).json({ error: 'De agenda is nog niet ingeschakeld (migratie 030).' });
     const row = await withReadConnection(async (c) => (await c.query(
-      `SELECT id, recur, to_char(recur_until,'YYYY-MM-DD') AS recur_until, to_char(planned_date,'YYYY-MM-DD') AS planned_date
+      `SELECT id, client_id, recur, to_char(recur_until,'YYYY-MM-DD') AS recur_until, to_char(planned_date,'YYYY-MM-DD') AS planned_date
          FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind='todo_series'`, [req.params.id, req.session.mkt.workspaceId]
     )).rows[0]);
-    if (!row) return res.status(404).json({ error: 'Reeks niet gevonden' });
+    if (!row || !agOwnRow(req, row)) return res.status(404).json({ error: 'Reeks niet gevonden' });
+    delete row.client_id;
     res.json({ success: true, series: row });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -2784,8 +2880,8 @@ router.delete('/api/mkt/agenda/items/:id', requireMkt, async (req, res) => {
     if (!(await agendaAvailable())) return res.status(503).json({ error: 'De agenda is nog niet ingeschakeld (migratie 030).' });
     const wsId = req.session.mkt.workspaceId;
     const n = await withWriteConnection(async (c) => {
-      const cur = (await c.query("SELECT id, kind FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind IN ('todo','todo_series')", [req.params.id, wsId])).rows[0];
-      if (!cur) return 0;
+      const cur = (await c.query("SELECT id, kind, client_id FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind IN ('todo','todo_series')", [req.params.id, wsId])).rows[0];
+      if (!cur || !agOwnRow(req, cur)) return 0;
       if (cur.kind === 'todo_series') await c.query('DELETE FROM marketing.client_items WHERE workspace_id=$1 AND series_id=$2', [wsId, cur.id]);
       await c.query('DELETE FROM marketing.client_items WHERE id=$1 AND workspace_id=$2', [cur.id, wsId]);
       return 1;
@@ -3224,7 +3320,17 @@ async function cloudinaryDestroy(publicId, resourceType) {
 // Asset verwijderen (uit DB, en bij Cloudinary als het daar staat).
 router.delete('/api/mkt/assets/:id', requireMkt, async (req, res) => {
   try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om assets te beheren' });
+    const isClient = mktClientLocked(req);
+    if (isClient ? !clientFullOn() : !mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om assets te beheren' });
+    // Klant-login: alleen bestanden van de eigen klant. Eerst controleren, vóór de waarschuwing
+    // hieronder (die toont titels van posts).
+    if (isClient) {
+      const own = await withReadConnection(async (c) => (await c.query(
+        'SELECT id FROM marketing.assets WHERE id=$1 AND workspace_id=$2 AND client_id=$3',
+        [parseInt(req.params.id, 10) || 0, req.session.mkt.workspaceId, mktLockedClientId(req)]
+      )).rows[0]);
+      if (!own) return res.status(404).json({ error: 'Asset niet gevonden' });
+    }
     // Zit het bestand in een post die nog geplaatst moet worden (los beeld, carrousel of
     // Reel-omslag)? Dan eerst waarschuwen; met ?force=1 wordt het toch verwijderd.
     if (String(req.query.force || '') !== '1') {
@@ -3252,9 +3358,9 @@ router.delete('/api/mkt/assets/:id', requireMkt, async (req, res) => {
       }
     }
     const done = await withWriteConnection(async (c) => (await c.query(
-      `DELETE FROM marketing.assets WHERE id=$1 AND workspace_id=$2
+      `DELETE FROM marketing.assets WHERE id=$1 AND workspace_id=$2${isClient ? ' AND client_id=$3' : ''}
        RETURNING id, provider, public_id, resource_type`,
-      [req.params.id, req.session.mkt.workspaceId]
+      isClient ? [req.params.id, req.session.mkt.workspaceId, mktLockedClientId(req)] : [req.params.id, req.session.mkt.workspaceId]
     )).rows[0]);
     if (!done) return res.status(404).json({ error: 'Asset niet gevonden' });
     if (done.provider === 'cloudinary' && done.public_id) {
