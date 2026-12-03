@@ -99,12 +99,12 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Eén takenlijst (`marketing.client_items`, kind `todo`), drie weergaven: menu "Agenda" (alle klanten), de To do-tab per klant (vast op die klant) en "Jouw prio's voor vandaag" op het overzicht. Afvinken op de ene plek is overal afgevinkt.
 - Migratie 030: `planned_date` (gepland op) naast `due_date` (deadline), tijd, duur, prioriteit (laag/normaal/hoog), type (taak/afspraak), interne taken (`client_id` leeg).
 - Herhaling: een reeks is een rij met kind `todo_series`. De keren worden berekend, niet opgeslagen. Een aangepaste of afgevinkte keer wordt een eigen rij met `series_id` + `occ_date`; een overgeslagen keer kind `todo_skip`.
-- Alleen voor het team. Klant-logins krijgen 403 op `/api/mkt/agenda*` en houden in hun To do-tab de oude lijst.
+- Team, en sinds december 2026 ook een klant-login met de volledige weergave: die ziet in de To do-tab de agenda, altijd vast op de eigen klant (`agFilter`, `agOwnRow`, `agFields`): nooit interne taken of taken van een andere klant, de klantenlijst bevat alleen de eigen klant, een nieuwe taak hoort altijd bij de eigen klant. Categorieën alleen lezen. Met `MKT_CLIENT_FULL=0` krijgen klant-logins weer 403 op `/api/mkt/agenda*` en de oude lijst.
 - Prio's op het overzicht: is er bij Gegevens een klant vastgezet (`overview_client_id`), dan alleen die klant, anders alle klanten. Een teamlid ziet de eigen taken en taken zonder eigenaar; de platform-admin alles.
 - Achterstallig: niet afgevinkte taken van eerdere dagen, plus gemiste herhalingen van de laatste 7 dagen.
 - Zonder migratie 030: het overzicht en de klanttab werken zoals voorheen; het menu Agenda meldt dat de migratie nodig is.
 - Categorieën met een eigen kleur (migratie 031, `marketing.agenda_categories`, `client_items.category_id`): per werkplek bij Instellingen, beheer door eigenaar of manager. In de agenda de schakelaar "Kleur op klant" of "Kleur op categorie" (per browser onthouden). Een categorie verwijderen laat de taken staan. Zonder migratie 031 werkt de agenda zonder categorieën.
-- Toewijzen (agenda, To do, Personen bij een post): teamleden en klant-logins van dezelfde werkplek, nooit accounts van een andere werkplek. Klant-logins zelf kunnen alleen het team kiezen. Terugval: `MKT_ASSIGN_CLIENTS=0`. De lijsten worden bij elke wissel van werkplek leeggemaakt (`bootstrap`), anders bleven namen van de vorige werkplek staan.
+- Toewijzen (agenda, To do, Personen bij een post): teamleden en klant-logins van dezelfde werkplek, nooit accounts van een andere werkplek. Klant-logins zelf kunnen alleen het team kiezen; wie er al op stond blijft staan (agenda: `keepAssignee`, posts: `clientAssignees`; het takenvenster zet zo iemand er als keuze bij, anders wiste opslaan de toewijzing). Terugval: `MKT_ASSIGN_CLIENTS=0`. De lijsten worden bij elke wissel van werkplek leeggemaakt (`bootstrap`), anders bleven namen van de vorige werkplek staan.
 - Later: een abonnementslink (iCal) zodat Google- en Apple-agenda de taken kunnen tonen (eenrichting).
 
 ## Beveiligingsheaders
@@ -131,7 +131,9 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
   - `my-tasks` voor een klant alleen taken van de eigen klant; `overview/pinned-client` geeft een klant geen klant-ID.
 - De notities bij Gegevens mag de klant zien (besluit eigenaar).
 - Uitzetten: `MKT_CLIENT_FULL=0`, dan weer de oude, beperkte weergave (Content planning, To do, Campagnes).
-- Nog te doen: stap 2 (het organische deel aanpassen voor de eigen klant) en stap 3 (To do als de agenda, vast op de eigen klant). De Ad Machine pakken we later aan.
+- Stap 2 (organische content aanpassen, `mktMayEditContent` / `canEditContent()`): posts van de eigen klant maken, bewerken, verslepen en verwijderen, de volgorde opslaan en bestanden van de eigen klant verwijderen. Blijft bij het team: automatisch publiceren en het publiceerkanaal (de server negeert die velden van een klant), "ter goedkeuring" zetten, Nu publiceren, de controle vooraf, "Schrijf met AI", kolommen beheren en labels aanmaken of verwijderen. De tijd van een post die automatisch geplaatst gaat worden verzet een klant niet (403; vergelijking op hele minuten; in het venster staat de datum vast met uitleg). Elke bewerking filtert in de query op `client_id` van de klant.
+- Stap 3 (To do = de agenda vast op de eigen klant): zie Agenda.
+- De Ad Machine pakken we later aan.
 
 ## Platform-admins
 - Een dashboard-admin die in de workspace inlogt met het admin-wachtwoord is platform-admin. De login wordt vastgelegd op `public.users` en niet op het marketing-account.
