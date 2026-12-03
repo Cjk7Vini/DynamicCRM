@@ -794,6 +794,8 @@ router.get('/api/mkt/auth/me', requireMktSession, async (req, res) => {
         WHERE a.id=$1`, [m.accountId]
     )).rows[0]);
     if (!data) { delete req.session.mkt; return res.status(401).json({ error: 'Sessie verlopen' }); }
+    // client_full: de klant-login ziet de volledige workspace van de eigen klant (MKT_CLIENT_FULL).
+    if (data.role === 'client') data.client_full = clientFullOn();
     res.json({ success: true, platformAdmin: false, account: data });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -844,6 +846,63 @@ function mktLockedClientId(req) { const m = req.session?.mkt; return m ? m.clien
 function mktClientAllowed(req, clientId) {
   if (!mktClientLocked(req)) return true;
   return String(clientId) === String(mktLockedClientId(req));
+}
+// Klant-login ziet de volledige workspace van de eigen klant (behalve Koppelingen en Ad Machine),
+// campagnes alleen bekijken. Uitzetten: MKT_CLIENT_FULL=0 (dan weer de oude, beperkte weergave).
+function clientFullOn() { return process.env.MKT_CLIENT_FULL !== '0'; }
+// Mag deze gebruiker de (alleen-lezen) gegevens van deze klant zien? Team: ja. Klant-login: alleen
+// de eigen klant, en alleen als de volledige weergave aan staat.
+function mktClientMayView(req, clientId) {
+  if (!mktClientLocked(req)) return true;
+  return clientFullOn() && mktClientAllowed(req, clientId);
+}
+// AI-analyses door een klant-login: max 5 per dag per klant (in het geheugen van de server,
+// telt alleen echte aanvragen aan Claude). Team-accounts hebben geen limiet.
+const CLIENT_AI_DAY_MAX = 5;
+const _clientAiUse = new Map(); // "ws:klant" -> { day: 'YYYY-MM-DD', n }
+function clientAiDayKey() { return new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Amsterdam' }); }
+// Geeft true als de klant-login nog een analyse mag doen; telt hem dan meteen mee.
+function clientAiTake(req, clientId) {
+  if (!mktClientLocked(req)) return true;
+  const key = `${req.session.mkt.workspaceId}:${clientId}`;
+  const day = clientAiDayKey();
+  const cur = _clientAiUse.get(key);
+  const n = (cur && cur.day === day) ? cur.n : 0;
+  if (n >= CLIENT_AI_DAY_MAX) return false;
+  _clientAiUse.set(key, { day, n: n + 1 });
+  if (_clientAiUse.size > 5000) { for (const [k, v] of _clientAiUse) { if (v.day !== day) _clientAiUse.delete(k); } }
+  return true;
+}
+// Mislukte analyse (fout bij Claude of in de invoer) telt niet mee.
+function clientAiGiveBack(req, clientId) {
+  if (!mktClientLocked(req)) return;
+  const key = `${req.session.mkt.workspaceId}:${clientId}`;
+  const cur = _clientAiUse.get(key);
+  if (cur && cur.day === clientAiDayKey() && cur.n > 0) cur.n -= 1;
+}
+// Hoort deze Meta-campagne bij deze klant (gekoppeld of via de workspace gemaakt)?
+async function clientOwnsCampaign(wsId, clientId, campaignId) {
+  const id = String(campaignId || '').trim();
+  if (!/^[0-9]{1,30}$/.test(id)) return false;
+  try {
+    const row = await withReadConnection(async (c) => (await c.query(
+      `SELECT 1 FROM marketing.campaign_links WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id::text=$3
+       UNION ALL
+       SELECT 1 FROM marketing.campaigns WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id::text=$3
+       LIMIT 1`, [wsId, clientId, id]
+    )).rows[0]);
+    return !!row;
+  } catch (_) { return false; }
+}
+const CLIENT_AI_LIMIT_MSG = 'Je hebt vandaag het maximum van 5 analyses bereikt. Morgen kan het weer.';
+// Voor de AI-analyses: team altijd door; klant-login alleen bij de eigen klant, met de volledige
+// weergave aan en binnen de daglimiet. Een analyse die mislukt (status 400 of hoger) telt niet mee.
+function clientAiGuard(req, res, clientId) {
+  if (!mktClientLocked(req)) return true;
+  if (!mktClientMayView(req, clientId)) { res.status(403).json({ error: 'Geen toegang' }); return false; }
+  if (!clientAiTake(req, clientId)) { res.status(429).json({ error: CLIENT_AI_LIMIT_MSG }); return false; }
+  res.on('finish', () => { if (res.statusCode >= 400) clientAiGiveBack(req, clientId); });
+  return true;
 }
 
 // Lijst klanten van de eigen workspace (standaard zonder gearchiveerde).
@@ -5000,7 +5059,7 @@ function extractJson(text) {
 // Lijst eerder aangemaakte campagnes (uit onze database).
 router.get('/api/mkt/clients/:clientId/campaigns', requireMkt, async (req, res) => {
   try {
-    if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
+    if (!mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -5563,11 +5622,12 @@ router.post('/api/mkt/clients/:clientId/ai/analysis', requireMkt, async (req, re
 // =======================================================================
 router.post('/api/mkt/clients/:clientId/ai/kpi-analysis', requireMkt, async (req, res) => {
   try {
-    if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
+    if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    if (!clientAiGuard(req, res, okClient)) return; // klant-login: max 5 analyses per dag
 
     const ads = (req.body && typeof req.body.ads === 'object' && req.body.ads) ? req.body.ads : null;
     if (!ads || ads.empty || ads.impressions == null) {
@@ -5707,11 +5767,12 @@ async function aiSumTotal(route, metric, S, U) {
 
 router.post('/api/mkt/clients/:clientId/ai/organic-analysis', requireMkt, async (req, res) => {
   try {
-    if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
+    if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    if (!clientAiGuard(req, res, okClient)) return; // klant-login: max 5 analyses per dag
     const b = req.body || {};
     const f = (b.figures && typeof b.figures === 'object') ? b.figures : null;
     if (!f) return res.status(400).json({ error: 'Geen cijfers om te analyseren' });
@@ -5810,11 +5871,12 @@ router.post('/api/mkt/clients/:clientId/ai/organic-analysis', requireMkt, async 
 
 router.post('/api/mkt/clients/:clientId/ai/audience-analysis', requireMkt, async (req, res) => {
   try {
-    if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
+    if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    if (!clientAiGuard(req, res, okClient)) return; // klant-login: max 5 analyses per dag
     const f = (req.body && typeof req.body.figures === 'object' && req.body.figures) ? req.body.figures : null;
     if (!f) return res.status(400).json({ error: 'Geen doelgroepcijfers om te analyseren' });
     const profile = await clientProfileForAi(okClient, wsId);
@@ -8065,10 +8127,16 @@ router.post('/api/mkt/clients/:clientId/meta-campaigns/:campaignId/rename', requ
 // Detail van een campagne: ad sets met hun advertenties.
 router.get('/api/mkt/clients/:clientId/meta-campaigns/:campaignId/detail', requireMkt, async (req, res) => {
   try {
-    if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
+    if (!mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    // Klant-login: alleen campagnes die aan de eigen klant gekoppeld of voor hem gemaakt zijn.
+    // Het token kan dat van de werkplek zijn, dus zonder deze controle zou een ander campagne-ID
+    // ook werken.
+    if (mktClientLocked(req) && !(await clientOwnsCampaign(wsId, okClient, req.params.campaignId))) {
+      return res.status(403).json({ error: 'Geen toegang tot deze campagne' });
+    }
     const token = await metaTokenForClient(wsId, okClient);
     if (!token) return res.status(400).json({ error: 'Geen Meta access token ingesteld' });
     const cid = req.params.campaignId;

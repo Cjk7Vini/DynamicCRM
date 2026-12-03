@@ -120,6 +120,14 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Dit geldt voor de pagina en voor alle routes die create-user gebruikt: `/api/admin/users*`, `/api/admin/create-user*`, `/api/admin/login-report` en `/api/mkt/admin/*`. Het churn-dashboard en het portaal (`/api/admin/praktijk-overzicht`, `/api/admin/praktijken`) blijven voor alle admins.
 - Zonder migratie 029: alleen de superadmin. Terugval naar de oude situatie (elke admin): env `CREATE_USER_ALL_ADMINS=1`.
 
+## Klant-logins (rol client)
+- Een klant-login is opgesloten in de eigen klant (`mktClientLocked`, `mktClientAllowed`). Sinds december 2026 ziet hij de volledige workspace van die klant (`client_full` in `/api/mkt/auth/me`, `clientFull()` in de workspace): Overzicht, Gegevens, Content planning, To do, Campagnes, Campagnebeheer en Rapportage. Koppelingen en Ad Machine blijven verborgen.
+- Stap 1 (alleen bekijken): Gegevens, Campagnes en Campagnebeheer zonder knoppen om iets te wijzigen (`roStrip` haalt de beheerknoppen weg, de server weigert ze ook). Bij de campagnedata geen richtlijnen of labels als "aandachtspunt" (verzoek Fleur).
+- Campagnedetail (`meta-campaigns/:id/detail`) voor een klant-login alleen bij een campagne die aan de eigen klant gekoppeld is of voor hem gemaakt (`clientOwnsCampaign`), omdat het token van de werkplek kan zijn. De advertentie-inhoud (`meta-ads/:id/creative`) blijft alleen voor het team.
+- AI-analyses (KPI, organisch, doelgroep) mogen voor een klant-login, max 5 per dag per klant (`clientAiGuard`, in het geheugen van de server; mislukte analyses tellen niet mee).
+- Uitzetten: `MKT_CLIENT_FULL=0`, dan weer de oude, beperkte weergave (Content planning, To do, Campagnes).
+- Nog te doen: stap 2 (het organische deel aanpassen voor de eigen klant) en stap 3 (To do als de agenda, vast op de eigen klant). De Ad Machine pakken we later aan.
+
 ## Platform-admins
 - Een dashboard-admin die in de workspace inlogt met het admin-wachtwoord is platform-admin. De login wordt vastgelegd op `public.users` en niet op het marketing-account.
 - Welke workspaces een platform-admin ziet: `public.users.mkt_workspace_ids` (migratie 028). NULL = alle workspaces. Dit geldt in de workspace-kiezer en in create-user (tab Marketing), niet in het churn-dashboard.
