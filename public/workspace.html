@@ -1542,6 +1542,9 @@ async function doLogout(){
   ME=null; IS_PLATFORM=false; IS_SUPER=false;
   appView.classList.add('hidden'); document.getElementById('pickerView').classList.add('hidden');
   loginView.classList.remove('hidden'); document.getElementById('password').value='';
+  // Pagina opnieuw laden, zodat niets van de vorige gebruiker blijft hangen (bijv. het verborgen
+  // menu van een klant-login als daarna een teamlid in hetzelfde tabblad inlogt).
+  try{ location.reload(); }catch(e){}
 }
 async function bootstrap(){
   // Lijsten die bij een werkplek horen leegmaken (wisselen van werkplek zonder herladen).
@@ -1740,7 +1743,7 @@ async function enterClientMode(){
   try{
     var r=await fetch('/api/mkt/clients',{credentials:'include'}); var d=await r.json();
     var c=(d.clients||[])[0];
-    if(c){ CLIENT_HOME_ID=c.id; CLIENT_HOME_NAME=c.name||ME.client_name||''; showClientHome(); }
+    if(c){ CLIENT_HOME_ID=c.id; CLIENT_HOME_NAME=c.name||ME.client_name||''; if(clientFull()){ openClient(c.id); } else { showClientHome(); } }
     else { document.getElementById('viewClientDetail').innerHTML='<div class="empty"><h4>Geen content</h4><p>Er is nog geen content voor je klaargezet.</p></div>'; navTo('clientDetail'); }
   }catch(e){}
 }
@@ -1769,8 +1772,24 @@ async function renderClientHome(clientId,clientName){
   box.innerHTML='<div class="hero" style="margin-bottom:20px"><div><h2 style="margin:0 0 4px;font-size:20px">Welkom'+(clientName?(', '+esc(clientName)):'')+'</h2><div style="font-size:13.5px;color:var(--muted)">Hier zie je wat er op je wacht, je volgende posts en je taken.</div></div><button class="btn btn-primary" onclick="openClient('+clientId+')">Naar mijn content</button></div>'+
     '<div style="display:flex;gap:14px;flex-wrap:wrap">'+panel('Wacht op jouw goedkeuring',pHtml)+panel('Eerstvolgende posts',upHtml)+panel('Jouw taken',tHtml)+'</div>';
 }
+// Klant-login met de volledige weergave (server: MKT_CLIENT_FULL): ziet alle tabbladen van de eigen
+// klant behalve Koppelingen en Ad Machine. Campagnes, campagnebeheer en Gegevens alleen bekijken.
+function clientFull(){return !!(ME&&ME.role==='client'&&ME.client_full);}
+// Klant-login: alleen bekijken (geen beheerknoppen, geen normlabels).
+function clientRO(){return !!(ME&&ME.role==='client');}
+// Beheerknoppen die een klant-login niet krijgt (de server weigert deze acties ook).
+var RO_FNS=/^\s*(openCampaign|renameCampaign|campStatus|campBudget|openCampLinks|adDelete|adStatus|adsetBudget|adsetDelete|adsetStatus|campaignDelete|campaignPublish|openAddAd|openAsModal|openEditAd|openEtModal)\(/;
+function roStrip(root){
+  if(!clientRO()||!root)return;
+  root.querySelectorAll('[onclick]').forEach(function(el){ if(RO_FNS.test(String(el.getAttribute('onclick')||'')))el.parentNode.removeChild(el); });
+}
 function applyClientMode(){
-  ['tabOverview','tabInfo','tabReport','tabCampaigns','tabIntegrations'].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display='none';});
+  if(clientFull()){
+    ['tabIntegrations','tabAdMachine'].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display='none';});
+    ['tabOverview','tabInfo','tabReport','tabCampaigns','tabCampReview','tabTodo'].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display='';});
+  } else {
+    ['tabOverview','tabInfo','tabReport','tabCampaigns','tabIntegrations'].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display='none';});
+  }
   var rb=document.getElementById('clientReportBar'); if(rb)rb.style.display='block';
   var back=document.querySelector('#viewClientDetail .back'); if(back)back.style.display='none';
   var login=document.getElementById('clientLoginCard'); if(login)login.style.display='none';
@@ -2476,7 +2495,11 @@ async function openClient(id){
     var r=await fetch('/api/mkt/clients/'+id,{credentials:'include'}); var d=await r.json();
     if(!r.ok||!d.success){alert(d.error||'Kon klant niet laden.');return;}
     CURRENT_CLIENT=d.client; renderClientDetail(d.client); navTo('clientDetail');
-    if(CLIENT_MODE){
+    if(CLIENT_MODE&&clientFull()){
+      applyClientMode();
+      document.querySelectorAll('#dTabs button').forEach(function(b){b.classList.toggle('active',b.id==='tabOverview');});
+      dTabShow('overview');
+    } else if(CLIENT_MODE){
       applyClientMode();
       document.querySelectorAll('#dTabs button').forEach(function(b){b.classList.remove('active');});
       var ct=document.querySelector('#dTabs button[onclick*="\'content\'"]'); if(ct)ct.classList.add('active');
@@ -2513,6 +2536,15 @@ function renderClientDetail(c){
   var _dfA=document.getElementById('dfAudience'); if(_dfA){_dfA.value=c.audience||'';audCount(_dfA);}
   DF_GOALS=Array.isArray(c.goals)?c.goals.slice():[]; dfRenderGoals();
   var isOwnerMgr=(ME.role==='owner'||ME.role==='manager'||ME.role==='platform_admin');
+  // Klant-login: Gegevens alleen bekijken. Elke keer opnieuw zetten, ook terug voor het team
+  // (na uitloggen herlaadt de pagina niet).
+  var infoRO=clientRO(), di=document.getElementById('dInfo');
+  if(di){
+    di.querySelectorAll('.card input,.card select,.card textarea').forEach(function(el){if(el.id!=='dfLogoFile'&&el.id!=='dfPinned')el.disabled=infoRO;});
+    di.querySelectorAll('.actions-split').forEach(function(el){el.style.display=infoRO?'none':'';});
+    var gl=document.getElementById('dfGoals'); if(gl)gl.style.pointerEvents=infoRO?'none':'';
+  }
+  var ncb=document.getElementById('newCampBtn'); if(ncb)ncb.style.display=infoRO?'none':'';
   document.getElementById('dDeleteBtn').style.display=isOwnerMgr?'':'none';
   document.getElementById('tabIntegrations').style.display=isOwnerMgr?'':'none';
   document.getElementById('tabCampaigns').style.display=isOwnerMgr?'':'none';
@@ -2585,7 +2617,7 @@ async function loadClientOverview(){
       '<span style="flex:1;font-size:13.5px">'+esc(p.title||'(zonder titel)')+'</span>'+
       (badgeTxt?'<span class="status '+badgeCls+'" style="white-space:nowrap">'+esc(badgeTxt)+'</span>':'')+'</div>';
   }).join('');}
-  var waitHtml=pending.length?postLines(pending,'Wacht op klant','scheduled'):'<div style="color:var(--muted);font-size:13px;padding-top:6px">Niets wacht op goedkeuring.</div>';
+  var waitHtml=pending.length?postLines(pending,CLIENT_MODE?'Wacht op jou':'Wacht op klant','scheduled'):'<div style="color:var(--muted);font-size:13px;padding-top:6px">Niets wacht op goedkeuring.</div>';
   var changeHtml=changes.length?postLines(changes,'Wijziging gevraagd','draft'):'<div style="color:var(--muted);font-size:13px;padding-top:6px">Geen wijzigingen gevraagd.</div>';
 
   var weekHtml=weekPosts.map(function(p){var st=POST_STATUS_LABEL[p.status]||p.status||'';
@@ -2609,8 +2641,8 @@ async function loadClientOverview(){
           '<div style="color:var(--muted);font-size:13px;padding-top:6px;line-height:1.6">De lopende advertentiecampagnes en hun resultaten (besteed, leads, CPL, budget) staan onder Campagnes.</div></div>'+
       '</div>'+
       '<div style="flex:1;min-width:280px;display:flex;flex-direction:column;gap:16px">'+
-        '<div class="card">'+cardHead('Mijn taken voor deze klant',cardLink('Alle taken','todo'))+taken+'</div>'+
-        '<div class="card">'+cardHead('In afwachting van klant',cardLink('Naar planning','content'))+waitHtml+'</div>'+
+        '<div class="card">'+cardHead(CLIENT_MODE?'Taken':'Mijn taken voor deze klant',cardLink('Alle taken','todo'))+taken+'</div>'+
+        '<div class="card">'+cardHead(CLIENT_MODE?'Wacht op jouw goedkeuring':'In afwachting van klant',cardLink('Naar planning','content'))+waitHtml+'</div>'+
         '<div class="card">'+cardHead('Aandacht nodig',cardLink('Naar planning','content'))+changeHtml+'</div>'+
       '</div>'+
     '</div>';
@@ -2626,7 +2658,7 @@ async function loadClientOverviewCijfers(cid){
     var r=await fetch('/api/mkt/clients/'+cid+'/meta-insights'+ovDateQS(),{credentials:'include'});
     var d=await r.json();
     if(!d||!d.success||!d.configured){
-      box.innerHTML='<div class="card"><div style="font-weight:700;font-size:15px;margin-bottom:4px">Cijfers</div><div style="color:var(--muted);font-size:13px">Nog geen Instagram of Meta gekoppeld voor deze klant. Koppel via het tabblad Koppelingen.</div></div>';
+      box.innerHTML='<div class="card"><div style="font-weight:700;font-size:15px;margin-bottom:4px">Cijfers</div><div style="color:var(--muted);font-size:13px">'+(CLIENT_MODE?'Er zijn nog geen cijfers beschikbaar. Je marketingteam maakt de koppeling met Instagram en Meta.':'Nog geen Instagram of Meta gekoppeld voor deze klant. Koppel via het tabblad Koppelingen.')+'</div></div>';
       return;
     }
     var ins=d.insights||{}, prev=d.insights_prev||{};
@@ -3552,7 +3584,8 @@ function cbadge(live,st){var col=live?'color:#166534;background:#dcfce7':'color:
 function campPerfBlock(a,perLblOverride){
   if(!a)return '';
   var badge=function(kind,txt){var m={ok:['binnen norm','#166534','#dcfce7'],warn:['aandachtspunt','#92400e','#fef3c7'],edge:['net op de grens','#92400e','#fef9c3'],diag:['monitoren','#334155','#e2e8f0']};var x=m[kind];if(!x)return '';var label=txt||x[0];return '<span style="font-size:10px;font-weight:700;color:'+x[1]+';background:'+x[2]+';padding:2px 8px;border-radius:20px;margin-left:8px;white-space:nowrap">'+label+'</span>';};
-  var row=function(label,sub,value,kind,txt){return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 2px;border-bottom:1px solid var(--line)"><div><span style="font-size:14px">'+label+'</span>'+(sub?' <span style="font-size:12px;color:var(--muted)">'+sub+'</span>':'')+'</div><div style="display:flex;align-items:center;white-space:nowrap"><strong>'+value+'</strong>'+badge(kind,txt)+'</div></div>';};
+  var noNorm=clientRO(); // klant-login: geen richtlijnen of labels als "aandachtspunt" (verzoek Fleur)
+  var row=function(label,sub,value,kind,txt){if(noNorm){sub='';kind=null;}return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 2px;border-bottom:1px solid var(--line)"><div><span style="font-size:14px">'+label+'</span>'+(sub?' <span style="font-size:12px;color:var(--muted)">'+sub+'</span>':'')+'</div><div style="display:flex;align-items:center;white-space:nowrap"><strong>'+value+'</strong>'+badge(kind,txt)+'</div></div>';};
   var h='<div class="section-h"><h4>Campagne data algemeen</h4><span style="font-size:12px;color:var(--muted)">'+esc(perLblOverride||wsPeriodLabel())+'</span></div><div class="card" style="margin-bottom:16px">';
   h+=row('Budget besteed','','&euro; '+crn(a.spend),null);
   h+=row('Weergaven / bereik','',crn(a.impressions)+' / '+crn(a.reach),null);
@@ -4060,7 +4093,7 @@ async function loadMetaInsightsInner(box){
   try{
     var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/meta-insights'+rptDateQS(),{credentials:'include'}); var d=await r.json();
     if(!r.ok||!d.success){box.innerHTML=rptDateBar()+'<div class="card" style="color:var(--muted);font-size:14px">Kon Meta-cijfers niet laden.</div>';return;}
-    if(!d.configured){box.innerHTML=rptDateBar()+'<div class="card" style="color:var(--muted);font-size:14px">Nog geen Meta-koppeling ingesteld. Vul in de Koppelingen-tab het access token en Instagram user ID in om cijfers te zien.</div>';return;}
+    if(!d.configured){box.innerHTML=rptDateBar()+'<div class="card" style="color:var(--muted);font-size:14px">'+(clientRO()?'Er zijn nog geen cijfers beschikbaar. Je marketingteam maakt de koppeling met Instagram en Meta.':'Nog geen Meta-koppeling ingesteld. Vul in de Koppelingen-tab het access token en Instagram user ID in om cijfers te zien.')+'</div>';return;}
     window.__rptData=d; window.__rptClientId=CURRENT_CLIENT.id;
     // Campagnes + koppelingen ophalen voor de campagnesecties (alleen deze klant).
     var camps=null, linkedIds=[];
@@ -4353,7 +4386,7 @@ async function runDoelgroepAnalyse(btn){
       box.innerHTML='<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:12px"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><span style="font-weight:700">Doelgroep-analyse</span><span style="font-size:11px;font-weight:600;color:var(--accent-2);border:1px solid var(--accent-2);border-radius:10px;padding:1px 7px">Claude</span></div>'+
         (a.samenvatting?'<div style="font-size:14px;line-height:1.55">'+esc(a.samenvatting)+'</div>':'')+mom+gw+
         aiList('Wie volgt het account',a.wie)+aiList('Vergelijking met de gewenste doelgroep',a.vergelijking)+aiList('Aandachtspunten voor de contentstrategie',a.acties)+
-        '<div style="font-size:11.5px;color:var(--faint);margin-top:12px">Gebaseerd op de doelgroepcijfers in deze rapportage. Tijden zijn Nederlandse tijd. Controleer altijd zelf voor je dit met de klant deelt.</div></div>';
+        '<div style="font-size:11.5px;color:var(--faint);margin-top:12px">Gebaseerd op de doelgroepcijfers in deze rapportage. Tijden zijn Nederlandse tijd.'+(clientRO()?'':' Controleer altijd zelf voor je dit met de klant deelt.')+'</div></div>';
     }
   }catch(e){box.innerHTML='<div style="color:#b91c1c;font-size:14px">Netwerkfout.</div>';}
   if(btn){btn.disabled=false;btn.textContent=orig;}
@@ -4368,7 +4401,7 @@ async function runAiAnalysis(){
   var tab=rptActiveTab(), d0=window.__rptData;
   var orig=btn.textContent; btn.disabled=true; btn.textContent='Bezig...';
   box.innerHTML='<div class="card" style="margin-bottom:18px;color:var(--muted);font-size:14px">Claude analyseert de '+(tab==='camp'?'campagnecijfers':'organische cijfers')+'...</div>';
-  var foot='Gebaseerd op exact de cijfers in deze rapportage ('+esc(rptPeriodLabel())+'). Controleer altijd zelf voor je dit met de klant deelt.';
+  var foot='Gebaseerd op exact de cijfers in deze rapportage ('+esc(rptPeriodLabel())+').'+(clientRO()?'':' Controleer altijd zelf voor je dit met de klant deelt.');
   try{
     if(tab==='camp'){
       var ads=d0.ads;
@@ -4390,8 +4423,8 @@ async function runAiAnalysis(){
       if(!r2.ok||!d2.success||!d2.analysis){box.innerHTML='<div class="card" style="margin-bottom:18px;color:#b91c1c;font-size:14px">'+esc((d2&&d2.error)||'Organische analyse mislukt.')+'</div>';}
       else{
         var b2=d2.analysis;
-        var body2=aiKpiTable(d2.kpis)+(b2.eindoordeel?'<div style="font-size:14px;line-height:1.5;margin-top:10px">'+esc(b2.eindoordeel)+'</div>':'')+aiList('Analyse',b2.analyse)+aiList('Wat je kunt doen',b2.acties);
-        box.innerHTML=aiCard('Organische analyse',b2.status,body2,foot+' Oordelen volgens de KPI-normen van deze workspace (Instellingen, KPI\'s organisch).');
+        var body2=(clientRO()?'':aiKpiTable(d2.kpis))+(b2.eindoordeel?'<div style="font-size:14px;line-height:1.5;margin-top:10px">'+esc(b2.eindoordeel)+'</div>':'')+aiList('Analyse',b2.analyse)+aiList('Wat je kunt doen',b2.acties);
+        box.innerHTML=aiCard('Organische analyse',b2.status,body2,foot+(clientRO()?'':' Oordelen volgens de KPI-normen van deze workspace (Instellingen, KPI\'s organisch).'));
       }
     }
   }catch(e){box.innerHTML='<div class="card" style="margin-bottom:18px;color:#b91c1c;font-size:14px">Netwerkfout.</div>';}
@@ -4638,7 +4671,9 @@ async function loadCampaigns(){
           '</div></div>';
       }).join('')+'</div>';
     }
-    body.innerHTML=own+'<div id="metaCampaigns" style="margin-top:24px"><div class="section-h"><h4>Live op Meta</h4></div><div class="card" style="color:var(--muted);font-size:14px">Bestaande campagnes ophalen...</div></div>';
+    if(clientRO()&&!d.campaigns.length)own='';
+    body.innerHTML=own+'<div id="metaCampaigns" style="margin-top:'+(own?'24px':'0')+'"><div class="section-h"><h4>Live op Meta</h4></div><div class="card" style="color:var(--muted);font-size:14px">Bestaande campagnes ophalen...</div></div>';
+    roStrip(body);
     loadMetaCampaigns();
   }catch(e){body.innerHTML='';showMsg('campMsg',false,'Netwerkfout.');}
 }
@@ -4676,6 +4711,7 @@ function closeCampDetail(){document.getElementById('campDetailModal').classList.
 async function openCampDetail(id,name){
   CD_CAMP=id; hideMsg('cdMsg');
   document.getElementById('cdTitle').textContent=name||'Campagne';
+  var cds=document.querySelector('#campDetailModal .sub'); if(cds)cds.textContent=clientRO()?'De advertentiesets en advertenties van deze campagne.':'Beheer de advertentiesets en advertenties. Wijzigingen gaan direct naar Meta.';
   document.getElementById('cdBody').innerHTML='<div class="empty"><span class="ws-spin"></span>Laden...</div>';
   document.getElementById('campDetailModal').classList.add('open');
   renderCampDetail();
@@ -4761,7 +4797,8 @@ async function renderCampDetail(){
         cdAudienceTable(s.audience)+
         '<div style="margin-top:12px">'+ads+'</div></div>';
     }).join('');
-    body.innerHTML=totalsHtml+(setsHtml||'<div class="empty" style="margin-top:6px">Nog geen advertentiesets. Voeg er een toe met de knop "Nieuwe ad set".</div>');
+    body.innerHTML=totalsHtml+(setsHtml||'<div class="empty" style="margin-top:6px">'+(clientRO()?'Nog geen advertentiesets.':'Nog geen advertentiesets. Voeg er een toe met de knop "Nieuwe ad set".')+'</div>');
+    roStrip(body);
   }catch(e){body.innerHTML='';showMsg('cdMsg',false,'Netwerkfout.');}
 }
 async function adsetDelete(id){
@@ -5086,16 +5123,19 @@ async function loadMetaCampaigns(){
     var linked=(ld&&ld.success&&ld.links)?ld.links.map(String):[];
     var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/meta-campaigns',{credentials:'include'}); var d=await r.json();
     if(!r.ok||!d.success){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4>'+linkBtn+'</div><div class="card" style="color:var(--muted);font-size:14px">Kon Meta-campagnes niet laden.</div>';return;}
-    if(!d.configured){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4></div><div class="card" style="color:var(--muted);font-size:14px">Vul in de Koppelingen-tab het access token en Ad Account ID in om de al lopende campagnes te zien.</div>';return;}
+    if(!d.configured){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4></div><div class="card" style="color:var(--muted);font-size:14px">'+(clientRO()?'Er is nog geen advertentiekoppeling ingesteld.':'Vul in de Koppelingen-tab het access token en Ad Account ID in om de al lopende campagnes te zien.')+'</div>';return;}
     if(d.error){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4>'+linkBtn+'</div><div class="card" style="color:var(--muted);font-size:13px">Niet beschikbaar: '+esc(d.error)+'</div>';return;}
     ALL_META_CAMPAIGNS=d.campaigns||[]; LINKED_CAMP_IDS=linked;
     var shown=ALL_META_CAMPAIGNS.filter(function(c){return linked.indexOf(String(c.id))>=0;});
-    if(!shown.length){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4>'+linkBtn+'</div><div class="card" style="color:var(--muted);font-size:14px">Nog geen campagnes aan deze klant gekoppeld. Klik op "Campagnes koppelen" om te kiezen welke campagnes bij deze klant horen.</div>';return;}
+    if(!shown.length){box.innerHTML='<div class="section-h"><h4>Live op Meta</h4>'+linkBtn+'</div><div class="card" style="color:var(--muted);font-size:14px">'+(clientRO()?'Er zijn nog geen campagnes gekoppeld.':'Nog geen campagnes aan deze klant gekoppeld. Klik op "Campagnes koppelen" om te kiezen welke campagnes bij deze klant horen.')+'</div>';return;}
     box.innerHTML='<div class="section-h"><h4>Live op Meta ('+shown.length+')</h4>'+linkBtn+'</div><div class="post-list">'+shown.map(function(c){
       var b=c.budget!=null?(' · &euro; '+c.budget.toFixed(2)+'/'+esc(c.budget_type||'')):'';
       var stats=(c.spend!=null||c.impressions!=null)?('<div class="cap" style="margin-top:8px">Laatste 30 dagen: &euro; '+num(c.spend)+' uitgegeven · '+num(c.impressions)+' impressies · '+num(c.clicks)+' klikken · CTR '+num(c.ctr)+'%</div>'):'';
       var ctrls='';
-      if(canManage){
+      if(clientRO()){
+        ctrls='<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'+
+          '<button class="btn btn-ghost" style="padding:6px 11px;font-size:12px" onclick="openCampDetail(\''+c.id+'\',\''+escJs(String(c.name).replace(/"/g,"").replace(/\x27/g,""))+'\')">Details / ad sets</button></div>';
+      } else if(canManage){
         var isActive=(c.status==='ACTIVE');
         ctrls='<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'+
           '<button class="btn btn-ghost" style="padding:6px 11px;font-size:12px" onclick="openCampDetail(\''+c.id+'\',\''+escJs(String(c.name).replace(/"/g,"").replace(/\x27/g,""))+'\')">Details / ad sets</button>'+
