@@ -880,6 +880,20 @@ function clientAiGiveBack(req, clientId) {
   const cur = _clientAiUse.get(key);
   if (cur && cur.day === clientAiDayKey() && cur.n > 0) cur.n -= 1;
 }
+// Is deze Instagram-post van dit Instagram-account? Vergelijkt de gebruikersnaam van de post met
+// die van het account. Bij twijfel (fout, geen account) nee.
+async function mediaOfAccount(mediaId, igUserId, token) {
+  if (!mediaId || !igUserId || !token) return false;
+  try {
+    const [acc, med] = await Promise.all([
+      graphGet(`${igUserId}`, { fields: 'username', access_token: token }),
+      graphGet(`${mediaId}`, { fields: 'username', access_token: token }),
+    ]);
+    const a = String((acc && acc.username) || '').toLowerCase();
+    const b = String((med && med.username) || '').toLowerCase();
+    return !!a && a === b;
+  } catch (_) { return false; }
+}
 // Hoort deze Meta-campagne bij deze klant (gekoppeld of via de workspace gemaakt)?
 async function clientOwnsCampaign(wsId, clientId, campaignId) {
   const id = String(campaignId || '').trim();
@@ -2290,8 +2304,9 @@ router.get('/api/mkt/my-tasks', requireMkt, async (req, res) => {
          FROM marketing.client_items ci
          JOIN marketing.clients cl ON cl.id = ci.client_id
         WHERE ci.workspace_id=$1 AND ci.kind='todo' AND ci.done=false AND ci.assignee_account_id=$2
+          ${mktClientLocked(req) ? 'AND ci.client_id = $3' : ''}
         ORDER BY ci.due_date ASC NULLS LAST, ci.created_at DESC`,
-      [wsId, me]
+      mktClientLocked(req) ? [wsId, me, mktLockedClientId(req)] : [wsId, me]
     )).rows);
     const today = new Date().toISOString().slice(0, 10);
     const overdue = rows.filter((r) => r.due_date && r.due_date < today).length;
@@ -3523,6 +3538,10 @@ router.get('/api/mkt/clients/:clientId/meta-ids', requireMkt, async (req, res) =
 });
 router.put('/api/mkt/clients/:clientId/meta-ids', requireMkt, async (req, res) => {
   try {
+    // Alleen het team. Een klant-login kon hier het Instagram- of advertentie-ID van een andere
+    // klant invullen; met het werkplek-token zag hij dan die cijfers (en de planner zou daarheen
+    // plaatsen). De workspace gebruikt dit formulier niet meer.
+    if (mktClientLocked(req)) return res.status(403).json({ error: 'De koppeling wordt door het team ingesteld' });
     if (!mktClientAllowed(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
@@ -6735,6 +6754,7 @@ router.get('/api/mkt/debug-insights', requireMkt, async (req, res) => {
 // Vastgepinde klant voor de hoofd-overzichtspagina. Leeg = algemeen overzicht.
 router.get('/api/mkt/overview/pinned-client', requireMkt, async (req, res) => {
   try {
+    if (mktClientLocked(req)) return res.json({ success: true, clientId: null }); // klant-login: geen andere klant-ID's
     const wsId = req.session.mkt.workspaceId;
     const row = await withReadConnection(async (c) => (await c.query(
       'SELECT overview_client_id FROM marketing.workspaces WHERE id=$1', [wsId]
@@ -7659,6 +7679,11 @@ router.get('/api/mkt/clients/:clientId/media/:mediaId/insights', requireMkt, asy
     if (!creds.token) return res.status(400).json({ error: 'Geen Meta-koppeling' });
     const mediaId = String(req.params.mediaId || '').replace(/[^0-9_]/g, '');
     if (!mediaId) return res.status(400).json({ error: 'Ongeldige media-id' });
+    // Klant-login: alleen posts van het eigen Instagram-account. Het token kan dat van de werkplek
+    // zijn, dus zonder deze controle werkte ook het ID van een post van een andere klant.
+    if (mktClientLocked(req) && !(await mediaOfAccount(mediaId, creds.igUserId, creds.token))) {
+      return res.status(403).json({ error: 'Geen toegang tot deze post' });
+    }
 
     const stats = {};
     let permissionMissing = false;

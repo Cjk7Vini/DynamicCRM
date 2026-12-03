@@ -1542,6 +1542,9 @@ async function doLogout(){
   ME=null; IS_PLATFORM=false; IS_SUPER=false;
   appView.classList.add('hidden'); document.getElementById('pickerView').classList.add('hidden');
   loginView.classList.remove('hidden'); document.getElementById('password').value='';
+  // Pagina opnieuw laden, zodat niets van de vorige gebruiker blijft hangen (bijv. het verborgen
+  // menu van een klant-login als daarna een teamlid in hetzelfde tabblad inlogt).
+  try{ location.reload(); }catch(e){}
 }
 async function bootstrap(){
   // Lijsten die bij een werkplek horen leegmaken (wisselen van werkplek zonder herladen).
@@ -4420,7 +4423,7 @@ async function runAiAnalysis(){
       if(!r2.ok||!d2.success||!d2.analysis){box.innerHTML='<div class="card" style="margin-bottom:18px;color:#b91c1c;font-size:14px">'+esc((d2&&d2.error)||'Organische analyse mislukt.')+'</div>';}
       else{
         var b2=d2.analysis;
-        var body2=aiKpiTable(d2.kpis)+(b2.eindoordeel?'<div style="font-size:14px;line-height:1.5;margin-top:10px">'+esc(b2.eindoordeel)+'</div>':'')+aiList('Analyse',b2.analyse)+aiList('Wat je kunt doen',b2.acties);
+        var body2=(clientRO()?'':aiKpiTable(d2.kpis))+(b2.eindoordeel?'<div style="font-size:14px;line-height:1.5;margin-top:10px">'+esc(b2.eindoordeel)+'</div>':'')+aiList('Analyse',b2.analyse)+aiList('Wat je kunt doen',b2.acties);
         box.innerHTML=aiCard('Organische analyse',b2.status,body2,foot+(clientRO()?'':' Oordelen volgens de KPI-normen van deze workspace (Instellingen, KPI\'s organisch).'));
       }
     }

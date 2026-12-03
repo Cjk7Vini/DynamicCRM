@@ -124,7 +124,12 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Een klant-login is opgesloten in de eigen klant (`mktClientLocked`, `mktClientAllowed`). Sinds december 2026 ziet hij de volledige workspace van die klant (`client_full` in `/api/mkt/auth/me`, `clientFull()` in de workspace): Overzicht, Gegevens, Content planning, To do, Campagnes, Campagnebeheer en Rapportage. Koppelingen en Ad Machine blijven verborgen.
 - Stap 1 (alleen bekijken): Gegevens, Campagnes en Campagnebeheer zonder knoppen om iets te wijzigen (`roStrip` haalt de beheerknoppen weg, de server weigert ze ook). Bij de campagnedata geen richtlijnen of labels als "aandachtspunt" (verzoek Fleur).
 - Campagnedetail (`meta-campaigns/:id/detail`) voor een klant-login alleen bij een campagne die aan de eigen klant gekoppeld is of voor hem gemaakt (`clientOwnsCampaign`), omdat het token van de werkplek kan zijn. De advertentie-inhoud (`meta-ads/:id/creative`) blijft alleen voor het team.
-- AI-analyses (KPI, organisch, doelgroep) mogen voor een klant-login, max 5 per dag per klant (`clientAiGuard`, in het geheugen van de server; mislukte analyses tellen niet mee).
+- AI-analyses (KPI, organisch, doelgroep) mogen voor een klant-login, max 5 per dag per klant (`clientAiGuard`, in het geheugen van de server; mislukte analyses tellen niet mee). Bij de organische analyse ziet de klant de normtabel niet.
+- Isolatie: een klant-login ziet alleen data van de eigen klant. Elke route met een klant moet `mktClientAllowed` / `mktClientMayView` gebruiken of klanten weigeren; een route met een los ID (post, bestand, taak, reactie) filtert in de query ook op `client_id`. Gecontroleerd in december 2026, daarbij dichtgezet:
+  - `PUT meta-ids` alleen voor het team (een klant kon het Instagram- of advertentie-ID van een andere klant invullen; met het werkplek-token zag hij dan die cijfers en zou de planner daarheen plaatsen).
+  - `media/:id/insights` voor een klant alleen bij een post van het eigen Instagram-account (`mediaOfAccount`, vergelijkt de gebruikersnaam).
+  - `my-tasks` voor een klant alleen taken van de eigen klant; `overview/pinned-client` geeft een klant geen klant-ID.
+- De notities bij Gegevens mag de klant zien (besluit eigenaar).
 - Uitzetten: `MKT_CLIENT_FULL=0`, dan weer de oude, beperkte weergave (Content planning, To do, Campagnes).
 - Nog te doen: stap 2 (het organische deel aanpassen voor de eigen klant) en stap 3 (To do als de agenda, vast op de eigen klant). De Ad Machine pakken we later aan.
 
