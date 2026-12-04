@@ -1288,6 +1288,7 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
     <h3 id="colModalTitle">Kolom bewerken</h3>
     <div class="sub">Pas de naam en kleur van deze kolom aan.</div>
     <div id="colMsg" class="inline-msg"></div>
+    <div id="colScopeNote" style="display:none;font-size:12.5px;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:8px 11px;margin-bottom:12px"></div>
     <div class="field"><label>Naam</label><input id="colName" maxlength="40" placeholder="Kolomnaam"></div>
     <div class="field"><label>Kleur</label>
       <div id="colSwatches" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"></div>
@@ -1877,7 +1878,7 @@ async function openTrelloImport(){
   _TI={cards:null,board:'',busy:false};
   ov.innerHTML='<div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:520px;max-width:100%;max-height:90vh;overflow:auto">'+
     '<div style="font-weight:700;font-size:16px;margin-bottom:4px">Trello-bord importeren</div>'+
-    '<div style="font-size:12.5px;color:var(--muted);margin-bottom:12px">In Trello: open het bord, menu (&middot;&middot;&middot;), <strong>Afdrukken, exporteren en delen</strong>, <strong>Exporteren als JSON</strong>. Sla het bestand op en kies het hieronder. Elke kaart wordt een post bij de gekozen klant; lijsten worden kolommen en labels worden labels.</div>'+
+    '<div style="font-size:12.5px;color:var(--muted);margin-bottom:12px">In Trello: open het bord, menu (&middot;&middot;&middot;), <strong>Afdrukken, exporteren en delen</strong>, <strong>Exporteren als JSON</strong>. Sla het bestand op en kies het hieronder. Elke kaart wordt een post bij de gekozen klant; lijsten worden kolommen en labels worden labels.<span id="tiScopeNote"></span></div>'+
     '<div class="field"><label>Bij welke klant?</label><select id="tiClient"><option value="">Laden...</option></select></div>'+
     '<div class="field"><label>Kanaal voor de posts</label><select id="tiChannel"><option value="instagram">Instagram</option><option value="facebook">Facebook</option><option value="linkedin">LinkedIn</option><option value="tiktok">TikTok</option><option value="other">Overig</option></select></div>'+
     '<div class="field"><label>Trello-bestand (.json)</label><input type="file" id="tiFile" accept=".json,application/json" onchange="tiRead(this)"></div>'+
@@ -1893,6 +1894,12 @@ async function openTrelloImport(){
     var sel=document.getElementById('tiClient'); if(!sel)return;
     var list=(d&&d.success&&d.clients)?d.clients.filter(function(c){return !c.archived;}):[];
     sel.innerHTML='<option value="">Kies een klant</option>'+list.map(function(c){return '<option value="'+c.id+'"'+((CURRENT_CLIENT&&String(CURRENT_CLIENT.id)===String(c.id))?' selected':'')+'>'+esc(c.name)+'</option>';}).join('');
+  }catch(e){}
+  // Komen nieuwe kolommen en labels alleen bij deze klant (migratie 037)? Dan dat erbij zeggen.
+  try{
+    var rc=await fetch('/api/mkt/columns',{credentials:'include'}); var dc=await rc.json();
+    var sn=document.getElementById('tiScopeNote');
+    if(sn&&dc&&dc.success&&dc.own_new)sn.textContent=' Nieuwe kolommen en labels komen alleen op het bord van die klant, niet bij andere klanten.';
   }catch(e){}
 }
 var _TI_RAW=null;
@@ -5452,21 +5459,30 @@ async function colDropOn(e,el){
 var CONTENT_COLS=[['idea','Ideeen'],['draft','Concept'],['scheduled','Ingepland'],['approved','Goedgekeurd']];
 // Eigen Planning-kolommen (migratie 015). null = nog niet geladen; dan vallen we
 // terug op de vaste standaardkolommen hierboven.
-var BOARD_COLS=null, BOARD_COLS_CUSTOM=false;
+var BOARD_COLS=null, BOARD_COLS_CUSTOM=false, BOARD_PER_CLIENT=false, BOARD_OWN_NEW=false;
 function boardCols(){
   if(BOARD_COLS&&BOARD_COLS.length)return BOARD_COLS.map(function(c){return {id:c.id,key:c.col_key,label:c.label,color:c.color||''};});
   return CONTENT_COLS.map(function(c){return {id:null,key:c[0],label:c[1],color:''};});
 }
+// Kolommen van het bord van de geopende klant: de gedeelde plus die van deze klant (migratie 037).
 async function loadBoardColumns(){
-  try{var r=await fetch('/api/mkt/columns',{credentials:'include'});var d=await r.json();if(d&&d.success){BOARD_COLS=d.columns||[];BOARD_COLS_CUSTOM=!!d.custom;}}catch(e){}
+  var q=CURRENT_CLIENT?('?client='+encodeURIComponent(CURRENT_CLIENT.id)):'';
+  try{var r=await fetch('/api/mkt/columns'+q,{credentials:'include'});var d=await r.json();if(d&&d.success){BOARD_COLS=d.columns||[];BOARD_COLS_CUSTOM=!!d.custom;BOARD_PER_CLIENT=!!d.per_client;BOARD_OWN_NEW=!!d.own_new;}}catch(e){}
 }
+// Is deze kolom/dit label gedeeld (staat bij alle klanten van de werkplek)?
+function boardShared(x){return !!(BOARD_PER_CLIENT&&x&&(x.client_id===null||x.client_id===undefined));}
 // Kolom toevoegen of bewerken via een echt venster: naam + kleur.
 var COL_EDIT_ID=null, COL_COLOR='';
 var COL_PRESETS=['#6366f1','#2563eb','#0ea5e9','#16a34a','#d97706','#dc2626','#db2777','#7c3aed','#64748b'];
 function openColumnEdit(id){
   COL_EDIT_ID=(id==null?null:id); hideMsg('colMsg');
-  var cur={label:'',color:''};
-  if(COL_EDIT_ID!=null&&BOARD_COLS){for(var k=0;k<BOARD_COLS.length;k++){if(String(BOARD_COLS[k].id)===String(COL_EDIT_ID)){cur={label:BOARD_COLS[k].label||'',color:BOARD_COLS[k].color||''};break;}}}
+  var cur={label:'',color:''}, curCol=null;
+  if(COL_EDIT_ID!=null&&BOARD_COLS){for(var k=0;k<BOARD_COLS.length;k++){if(String(BOARD_COLS[k].id)===String(COL_EDIT_ID)){curCol=BOARD_COLS[k];cur={label:BOARD_COLS[k].label||'',color:BOARD_COLS[k].color||''};break;}}}
+  // Uitleg: geldt de kolom voor alle klanten, of alleen voor deze klant?
+  var note=document.getElementById('colScopeNote'), nt='';
+  if(COL_EDIT_ID==null){ if(BOARD_OWN_NEW&&CURRENT_CLIENT)nt='De nieuwe kolom komt alleen op het bord van '+esc(CURRENT_CLIENT.name||'deze klant')+'.'; }
+  else if(boardShared(curCol)){ nt='Deze kolom staat op het bord van alle klanten. Een andere naam of kleur geldt dus voor alle klanten.'; }
+  if(note){note.innerHTML=nt;note.style.display=nt?'':'none';}
   var t=document.getElementById('colModalTitle'); if(t)t.textContent=(COL_EDIT_ID==null?'Nieuwe kolom':'Kolom bewerken');
   document.getElementById('colName').value=cur.label;
   COL_COLOR=cur.color||'';
@@ -5489,7 +5505,7 @@ async function saveColModal(){
   var btn=document.getElementById('colSaveBtn'); var ot=btn.textContent; btn.disabled=true; btn.textContent='Opslaan...';
   try{
     var r;
-    if(COL_EDIT_ID==null){ r=await fetch('/api/mkt/columns',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:name,color:COL_COLOR})}); }
+    if(COL_EDIT_ID==null){ r=await fetch('/api/mkt/columns',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:name,color:COL_COLOR,client_id:CURRENT_CLIENT?CURRENT_CLIENT.id:null})}); }
     else { r=await fetch('/api/mkt/columns/'+COL_EDIT_ID,{method:'PATCH',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:name,color:COL_COLOR})}); }
     var d=await r.json();
     if(r.ok&&d.success){closeColModal();await loadBoardColumns();renderContentView();}
@@ -5499,7 +5515,11 @@ async function saveColModal(){
 }
 async function deleteBoardColumn(id){
   if(id==null)return;
-  if(!confirm('Deze kolom verwijderen? Posts in deze kolom blijven bestaan en verschijnen in de eerste kolom.'))return;
+  var col=null; (BOARD_COLS||[]).forEach(function(c){if(String(c.id)===String(id))col=c;});
+  var msgTxt=boardShared(col)
+    ?'Deze kolom staat op het bord van alle klanten. Verwijderen haalt hem bij alle klanten weg; posts in deze kolom blijven bestaan en verschijnen in de eerste kolom. Doorgaan?'
+    :'Deze kolom verwijderen? Posts in deze kolom blijven bestaan en verschijnen in de eerste kolom.';
+  if(!confirm(msgTxt))return;
   try{var r=await fetch('/api/mkt/columns/'+id,{method:'DELETE',credentials:'include'});var d=await r.json();if(r.ok&&d.success){await loadBoardColumns();renderContentView();}else{alert((d&&d.error)||'Kon kolom niet verwijderen.');}}catch(e){alert('Netwerkfout.');}
 }
 async function moveBoardColumn(id,dir){
@@ -5536,10 +5556,12 @@ var CONTENT_LABELS=[
   {k:'gepost',l:'Gepost',c:'#16a34a'}
 ];
 var CUSTOM_LABELS=[];
+// Eigen labels van de geopende klant: de gedeelde plus die van deze klant (migratie 037).
 async function loadCustomLabels(){
-  try{var r=await fetch('/api/mkt/label-defs',{credentials:'include'});var d=await r.json();CUSTOM_LABELS=(d&&d.success&&d.labels)?d.labels:[];}catch(e){CUSTOM_LABELS=[];}
+  var q=CURRENT_CLIENT?('?client='+encodeURIComponent(CURRENT_CLIENT.id)):'';
+  try{var r=await fetch('/api/mkt/label-defs'+q,{credentials:'include'});var d=await r.json();CUSTOM_LABELS=(d&&d.success&&d.labels)?d.labels:[];}catch(e){CUSTOM_LABELS=[];}
 }
-function allLabelDefs(){return CONTENT_LABELS.concat(CUSTOM_LABELS.map(function(x){return {k:'c'+x.id,l:x.label,c:x.color||'#6366f1',custom:true,id:x.id};}));}
+function allLabelDefs(){return CONTENT_LABELS.concat(CUSTOM_LABELS.map(function(x){return {k:'c'+x.id,l:x.label,c:x.color||'#6366f1',custom:true,id:x.id,shared:boardShared(x)};}));}
 function labelDef(k){return allLabelDefs().filter(function(x){return x.k===k;})[0];}
 function labelChips(labels){
   if(!labels||!labels.length)return '';
@@ -5661,13 +5683,14 @@ async function nlSave(){
 }
 async function saveCustomLabel(name,color){
   try{
-    var r=await fetch('/api/mkt/label-defs',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:name,color:color.trim()})});
+    var r=await fetch('/api/mkt/label-defs',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:name,color:color.trim(),client_id:CURRENT_CLIENT?CURRENT_CLIENT.id:null})});
     var d=await r.json();
     if(r.ok&&d.success){await loadCustomLabels();renderPfLabels();return true;}else{alert(d.error||'Kon label niet aanmaken.');return false;}
   }catch(e){alert('Netwerkfout.');return false;}
 }
 async function deleteCustomLabel(id){
-  if(!confirm('Dit label verwijderen? Het verdwijnt van alle kaarten.'))return;
+  var def=labelDef('c'+id);
+  if(!confirm((def&&def.shared)?'Dit label staat bij alle klanten. Verwijderen haalt het weg bij alle klanten en van alle kaarten. Doorgaan?':'Dit label verwijderen? Het verdwijnt van alle kaarten.'))return;
   try{var r=await fetch('/api/mkt/label-defs/'+id,{method:'DELETE',credentials:'include'});var d=await r.json();
     if(r.ok&&d.success){var k='c'+id;var i=PF_LABELS.indexOf(k);if(i>=0)PF_LABELS.splice(i,1);await loadCustomLabels();renderPfLabels();}else{alert(d.error||'Kon label niet verwijderen.');}
   }catch(e){alert('Netwerkfout.');}

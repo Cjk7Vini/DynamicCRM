@@ -1232,6 +1232,47 @@ async function contentColumnsColorAvailable() {
     return r.length > 0;
   } catch (_) { return false; }
 }
+// Kolommen en labels per klant (migratie 037): client_id leeg = gedeeld (alle klanten van de
+// werkplek, zoals alle bestaande), gevuld = alleen op het bord van die klant.
+let _hasBoardScope = null;
+async function boardScopeAvailable() {
+  if (_hasBoardScope === true) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      `SELECT table_name FROM information_schema.columns
+        WHERE table_schema='marketing' AND table_name IN ('content_columns','content_labels') AND column_name='client_id'`
+    )).rows);
+    const ok = r.length === 2;
+    if (ok) _hasBoardScope = true;
+    return ok;
+  } catch (_) { return false; }
+}
+// Nieuwe kolommen en labels alleen voor de klant waar ze gemaakt worden. Uitzetten:
+// MKT_BOARD_PER_CLIENT=0 (dan worden nieuwe weer gedeeld). Lezen blijft altijd per klant
+// gefilterd zodra de migratie er is, zodat namen van de ene klant nooit bij een andere komen.
+function boardPerClientOn() { return process.env.MKT_BOARD_PER_CLIENT !== '0'; }
+// Voor welk klantbord is deze aanvraag? Klant-login: altijd de eigen klant. Team: de klant uit
+// de aanvraag (moet bij de werkplek horen), of null (alleen de gedeelde).
+// Geeft { client } of { error, code }.
+async function boardClient(req, raw) {
+  const wsId = req.session.mkt.workspaceId;
+  if (mktClientLocked(req)) {
+    const own = await clientInWorkspace(mktLockedClientId(req), wsId);
+    return own ? { client: own } : { error: 'Klant niet gevonden', code: 404 };
+  }
+  if (raw === undefined || raw === null || raw === '') return { client: null };
+  const ok = await clientInWorkspace(raw, wsId);
+  return ok ? { client: ok } : { error: 'Klant niet gevonden', code: 404 };
+}
+// WHERE-deel voor kolommen of labels van een bord: gedeeld plus die van de klant.
+// Zonder migratie: alles van de werkplek (oude werking). params[0] is de werkplek.
+function boardScopeWhere(scope, clientId, params, alias) {
+  const a = alias ? alias + '.' : '';
+  if (!scope) return '';
+  if (clientId == null) return ` AND ${a}client_id IS NULL`;
+  params.push(clientId);
+  return ` AND (${a}client_id IS NULL OR ${a}client_id=$${params.length})`;
+}
 function validColHexColor(v) {
   const s = String(v == null ? '' : v).trim();
   if (!s) return null; // leeg = geen kleur
@@ -1247,12 +1288,15 @@ const DEFAULT_CONTENT_COLS = [
 ];
 // Een post-status is geldig als het een standaardstatus is (POST_STATUS) of een
 // eigen kolom-sleutel van deze werkplek. Zo kun je posts naar eigen kolommen slepen.
-async function isValidPostStatus(wsId, status) {
+async function isValidPostStatus(wsId, status, clientId) {
   if (status == null) return false;
   if (POST_STATUS.includes(status)) return true;
   if (!(await contentColumnsAvailable())) return false;
+  // Per klant (migratie 037): alleen een gedeelde kolom of een kolom van de klant van de post.
+  const params = [wsId, String(status)];
+  const extra = (clientId != null && await boardScopeAvailable()) ? boardScopeWhere(true, clientId, params) : '';
   const ok = await withReadConnection(async (c) => (await c.query(
-    'SELECT 1 FROM marketing.content_columns WHERE workspace_id=$1 AND col_key=$2', [wsId, String(status)]
+    `SELECT 1 FROM marketing.content_columns WHERE workspace_id=$1 AND col_key=$2${extra}`, params
   )).rows[0]);
   return !!ok;
 }
@@ -1785,7 +1829,7 @@ router.post('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => 
     const { title, body, channel, status, scheduled_at, asset_id, auto_publish, publish_channel } = req.body || {};
     if (!title || !String(title).trim()) return res.status(400).json({ error: 'Titel is verplicht' });
     const ch = POST_CHANNELS.includes(channel) ? channel : 'other';
-    const st = (await isValidPostStatus(wsId, status)) ? status : 'idea';
+    const st = (await isValidPostStatus(wsId, status, okClient)) ? status : 'idea';
     let when = null;
     if (scheduled_at) {
       const d = new Date(scheduled_at);
@@ -1883,9 +1927,11 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
       }
     }
     // Oude status onthouden om een verplaatsing in het activiteiten-log te zetten.
-    let oldStatus = null;
-    if (b.status !== undefined) {
-      oldStatus = await withReadConnection(async (c) => { const r = (await c.query('SELECT status FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2', [req.params.id, wsId])).rows[0]; return r ? r.status : null; });
+    let oldStatus = null; let postClient = null;
+    if (b.status !== undefined || b.labels !== undefined) {
+      const pr = await withReadConnection(async (c) => (await c.query('SELECT status, client_id FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2', [req.params.id, wsId])).rows[0]);
+      if (b.status !== undefined) oldStatus = pr ? pr.status : null;
+      postClient = pr ? pr.client_id : null;
     }
     const sets = [], vals = []; let i = 1;
     if (b.title !== undefined) {
@@ -1894,7 +1940,7 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
     }
     if (b.body !== undefined) { sets.push(`body=$${i++}`); vals.push(b.body === '' ? null : b.body); }
     if (b.channel !== undefined && POST_CHANNELS.includes(b.channel)) { sets.push(`channel=$${i++}`); vals.push(b.channel); }
-    if (b.status !== undefined && await isValidPostStatus(wsId, b.status)) { sets.push(`status=$${i++}`); vals.push(b.status); }
+    if (b.status !== undefined && await isValidPostStatus(wsId, b.status, postClient)) { sets.push(`status=$${i++}`); vals.push(b.status); }
     if (b.post_type !== undefined && POST_TYPES.includes(b.post_type) && await postTypeAvailable()
         && (b.post_type !== 'storyreeks' || await storySeriesAvailable())) { sets.push(`post_type=$${i++}`); vals.push(b.post_type); }
     let carouselWarn = null;
@@ -1933,7 +1979,17 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
       sets.push(`cover_color=$${i++}`); vals.push(cc);
     }
     if (b.labels !== undefined && await contentLabelsAvailable()) {
-      const clean = Array.isArray(b.labels) ? b.labels.map((x) => String(x)).filter((x) => CONTENT_LABEL_KEYS.includes(x) || /^c\d+$/.test(x)) : [];
+      let clean = Array.isArray(b.labels) ? b.labels.map((x) => String(x)).filter((x) => CONTENT_LABEL_KEYS.includes(x) || /^c\d+$/.test(x)) : [];
+      // Eigen labels (c<id>) alleen als ze gedeeld zijn of van de klant van de post (migratie 037).
+      const own = clean.filter((x) => /^c\d+$/.test(x)).map((x) => parseInt(x.slice(1), 10));
+      if (own.length && postClient != null && await contentLabelDefsAvailable() && await boardScopeAvailable()) {
+        const params = [wsId, own];
+        const extra = boardScopeWhere(true, postClient, params);
+        const okIds = new Set((await withReadConnection(async (c) => (await c.query(
+          `SELECT id FROM marketing.content_labels WHERE workspace_id=$1 AND id = ANY($2::int[])${extra}`, params
+        )).rows)).map((r) => 'c' + r.id));
+        clean = clean.filter((x) => !/^c\d+$/.test(x) || okIds.has(x));
+      }
       sets.push(`labels=$${i++}`); vals.push(clean);
     }
     if (b.blocks !== undefined && await contentBlocksAvailable()) {
@@ -2915,11 +2971,15 @@ router.get('/api/mkt/upcoming-posts', requireMkt, async (req, res) => {
 router.get('/api/mkt/label-defs', requireMkt, async (req, res) => {
   try {
     if (!(await contentLabelDefsAvailable())) return res.json({ success: true, labels: [] });
+    const bc = await boardClient(req, req.query.client);
+    if (bc.error) return res.status(bc.code).json({ error: bc.error });
+    const scope = await boardScopeAvailable();
+    const params = [req.session.mkt.workspaceId];
+    const extra = boardScopeWhere(scope, bc.client, params);
     const rows = await withReadConnection(async (c) => (await c.query(
-      'SELECT id, label, color FROM marketing.content_labels WHERE workspace_id=$1 ORDER BY created_at ASC',
-      [req.session.mkt.workspaceId]
+      `SELECT id, label, color${scope ? ', client_id' : ''} FROM marketing.content_labels WHERE workspace_id=$1${extra} ORDER BY created_at ASC`, params
     )).rows);
-    res.json({ success: true, labels: rows });
+    res.json({ success: true, labels: rows, per_client: scope, own_new: scope && boardPerClientOn() });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 router.post('/api/mkt/label-defs', requireMkt, async (req, res) => {
@@ -2930,9 +2990,15 @@ router.post('/api/mkt/label-defs', requireMkt, async (req, res) => {
     if (!label) return res.status(400).json({ error: 'Labelnaam is verplicht' });
     let color = String((req.body && req.body.color) || '').trim();
     if (!/^#[0-9a-fA-F]{6}$/.test(color)) color = '#6366f1';
+    // Per klant (migratie 037): het label hoort bij de klant waar het gemaakt wordt.
+    const bc = await boardClient(req, req.body && req.body.client_id);
+    if (bc.error) return res.status(bc.code).json({ error: bc.error });
+    const own = (bc.client != null && boardPerClientOn() && await boardScopeAvailable()) ? bc.client : null;
     const row = await withWriteConnection(async (c) => (await c.query(
-      'INSERT INTO marketing.content_labels (workspace_id, label, color) VALUES ($1,$2,$3) RETURNING id, label, color',
-      [req.session.mkt.workspaceId, label, color]
+      own != null
+        ? 'INSERT INTO marketing.content_labels (workspace_id, label, color, client_id) VALUES ($1,$2,$3,$4) RETURNING id, label, color, client_id'
+        : 'INSERT INTO marketing.content_labels (workspace_id, label, color) VALUES ($1,$2,$3) RETURNING id, label, color',
+      own != null ? [req.session.mkt.workspaceId, label, color, own] : [req.session.mkt.workspaceId, label, color]
     )).rows[0]);
     res.json({ success: true, label: row });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -3010,11 +3076,15 @@ router.post('/api/mkt/import/trello', requireMkt, async (req, res) => {
     if (!cards.length) return res.json({ success: true, created: 0, skipped: 0, columns_created: 0, labels_created: 0, import_started_at: startedAt.toISOString() });
 
     const hasCols = await contentColumnsAvailable();
-    const hasColColor = hasCols && await contentColumnsColorAvailable();
     const hasLabelDefs = await contentLabelDefsAvailable();
     const hasLabels = await contentLabelsAvailable();
     const extras = await postExtrasAvailable();
     if (hasCols) await ensureContentColumns(wsId);
+    // Per klant (migratie 037): zoeken in de gedeelde kolommen/labels plus die van deze klant,
+    // nieuwe alleen voor deze klant. Zo komen lijsten en labels van het bord van de ene klant
+    // nooit op het bord van een andere.
+    const scope = await boardScopeAvailable();
+    const ownNew = scope && boardPerClientOn();
 
     const result = await withWriteConnection(async (c) => {
       await c.query('BEGIN');
@@ -3023,7 +3093,9 @@ router.post('/api/mkt/import/trello', requireMkt, async (req, res) => {
         // Kolommen: zoeken op naam (hoofdletters maken niet uit), anders achteraan aanmaken.
         const colByName = {};
         if (hasCols) {
-          (await c.query('SELECT col_key, label FROM marketing.content_columns WHERE workspace_id=$1', [wsId])).rows
+          const cp = [wsId]; const cw = boardScopeWhere(scope, okClient, cp);
+          // Eigen kolom van de klant gaat voor een gedeelde met dezelfde naam (ORDER: gedeeld eerst, eigen overschrijft).
+          (await c.query(`SELECT col_key, label FROM marketing.content_columns WHERE workspace_id=$1${cw} ORDER BY ${scope ? '(client_id IS NOT NULL) ASC, ' : ''}position ASC, id ASC`, cp)).rows
             .forEach((r) => { colByName[String(r.label).trim().toLowerCase()] = r.col_key; });
           for (const name of [...new Set(cards.map((x) => x.list).filter(Boolean))]) {
             const k = name.toLowerCase();
@@ -3031,10 +3103,10 @@ router.post('/api/mkt/import/trello', requireMkt, async (req, res) => {
             const pos = (await c.query('SELECT COALESCE(MAX(position),-1)+1 AS p FROM marketing.content_columns WHERE workspace_id=$1', [wsId])).rows[0].p;
             const colKey = 'col_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
             await c.query(
-              hasColColor
-                ? 'INSERT INTO marketing.content_columns (workspace_id, col_key, label, position, color) VALUES ($1,$2,$3,$4,NULL)'
+              ownNew
+                ? 'INSERT INTO marketing.content_columns (workspace_id, col_key, label, position, client_id) VALUES ($1,$2,$3,$4,$5)'
                 : 'INSERT INTO marketing.content_columns (workspace_id, col_key, label, position) VALUES ($1,$2,$3,$4)',
-              [wsId, colKey, name, pos]
+              ownNew ? [wsId, colKey, name, pos, okClient] : [wsId, colKey, name, pos]
             );
             colByName[k] = colKey; columnsCreated++;
           }
@@ -3042,13 +3114,19 @@ router.post('/api/mkt/import/trello', requireMkt, async (req, res) => {
         // Labels: zoeken op naam, anders aanmaken met de Trello-kleur.
         const labelByName = {};
         if (hasLabelDefs && hasLabels) {
-          (await c.query('SELECT id, label FROM marketing.content_labels WHERE workspace_id=$1', [wsId])).rows
+          const lp = [wsId]; const lw = boardScopeWhere(scope, okClient, lp);
+          (await c.query(`SELECT id, label FROM marketing.content_labels WHERE workspace_id=$1${lw} ORDER BY ${scope ? '(client_id IS NOT NULL) ASC, ' : ''}id ASC`, lp)).rows
             .forEach((r) => { labelByName[String(r.label).trim().toLowerCase()] = r.id; });
           for (const card of cards) {
             for (const l of card.labels) {
               const k = l.name.toLowerCase();
               if (labelByName[k]) continue;
-              const row = (await c.query('INSERT INTO marketing.content_labels (workspace_id, label, color) VALUES ($1,$2,$3) RETURNING id', [wsId, l.name, l.color])).rows[0];
+              const row = (await c.query(
+                ownNew
+                  ? 'INSERT INTO marketing.content_labels (workspace_id, label, color, client_id) VALUES ($1,$2,$3,$4) RETURNING id'
+                  : 'INSERT INTO marketing.content_labels (workspace_id, label, color) VALUES ($1,$2,$3) RETURNING id',
+                ownNew ? [wsId, l.name, l.color, okClient] : [wsId, l.name, l.color]
+              )).rows[0];
               labelByName[k] = row.id; labelsCreated++;
             }
           }
@@ -3089,12 +3167,18 @@ router.get('/api/mkt/columns', requireMkt, async (req, res) => {
       return res.json({ success: true, columns: DEFAULT_CONTENT_COLS.map((d, i) => ({ id: null, col_key: d.col_key, label: d.label, position: i })), custom: false });
     }
     const wsId = req.session.mkt.workspaceId;
+    const bc = await boardClient(req, req.query.client);
+    if (bc.error) return res.status(bc.code).json({ error: bc.error });
     await ensureContentColumns(wsId);
     const hasColor = await contentColumnsColorAvailable();
+    const scope = await boardScopeAvailable();
+    const params = [wsId];
+    const extra = boardScopeWhere(scope, bc.client, params);
     const rows = await withReadConnection(async (c) => (await c.query(
-      `SELECT id, col_key, label, position${hasColor ? ', color' : ''} FROM marketing.content_columns WHERE workspace_id=$1 ORDER BY position ASC, id ASC`, [wsId]
+      `SELECT id, col_key, label, position${hasColor ? ', color' : ''}${scope ? ', client_id' : ''} FROM marketing.content_columns WHERE workspace_id=$1${extra} ORDER BY position ASC, id ASC`, params
     )).rows);
-    res.json({ success: true, columns: rows, custom: true });
+    // per_client: kolommen per klant mogelijk (migratie 037); own_new: nieuwe kolommen komen alleen bij de klant.
+    res.json({ success: true, columns: rows, custom: true, per_client: scope, own_new: scope && boardPerClientOn() });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 router.post('/api/mkt/columns', requireMkt, async (req, res) => {
@@ -3109,13 +3193,18 @@ router.post('/api/mkt/columns', requireMkt, async (req, res) => {
     let color = null;
     if (hasColor) { const cc = validColHexColor(req.body && req.body.color); if (cc === undefined) return res.status(400).json({ error: 'Ongeldige kleur (gebruik #RRGGBB)' }); color = cc; }
     const colKey = 'col_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    // Per klant (migratie 037): de kolom hoort bij de klant waar hij gemaakt wordt.
+    const bc = await boardClient(req, req.body && req.body.client_id);
+    if (bc.error) return res.status(bc.code).json({ error: bc.error });
+    const own = (bc.client != null && boardPerClientOn() && await boardScopeAvailable()) ? bc.client : null;
     const row = await withWriteConnection(async (c) => {
       const pos = (await c.query('SELECT COALESCE(MAX(position),-1)+1 AS p FROM marketing.content_columns WHERE workspace_id=$1', [wsId])).rows[0].p;
+      const cols = ['workspace_id', 'col_key', 'label', 'position']; const vals = [wsId, colKey, label, pos];
+      if (hasColor) { cols.push('color'); vals.push(color); }
+      if (own != null) { cols.push('client_id'); vals.push(own); }
       return (await c.query(
-        hasColor
-          ? 'INSERT INTO marketing.content_columns (workspace_id, col_key, label, position, color) VALUES ($1,$2,$3,$4,$5) RETURNING id, col_key, label, position, color'
-          : 'INSERT INTO marketing.content_columns (workspace_id, col_key, label, position) VALUES ($1,$2,$3,$4) RETURNING id, col_key, label, position',
-        hasColor ? [wsId, colKey, label, pos, color] : [wsId, colKey, label, pos]
+        `INSERT INTO marketing.content_columns (${cols.join(', ')}) VALUES (${vals.map((_, k) => '$' + (k + 1)).join(', ')})
+         RETURNING id, col_key, label, position${hasColor ? ', color' : ''}${own != null ? ', client_id' : ''}`, vals
       )).rows[0];
     });
     res.json({ success: true, column: row });
@@ -3145,8 +3234,19 @@ router.delete('/api/mkt/columns/:id', requireMkt, async (req, res) => {
     if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
     if (!(await contentColumnsAvailable())) return res.status(503).json({ error: 'Nog niet ingeschakeld.' });
     const wsId = req.session.mkt.workspaceId;
-    const cnt = await withReadConnection(async (c) => (await c.query('SELECT COUNT(*)::int AS n FROM marketing.content_columns WHERE workspace_id=$1', [wsId])).rows[0].n);
-    if (cnt <= 1) return res.status(400).json({ error: 'Er moet minstens een kolom overblijven' });
+    if (await boardScopeAvailable()) {
+      // Per klant (migratie 037): een gedeelde kolom staat op elk klantbord, dus daarvan moet er
+      // altijd minstens één blijven. Een eigen kolom mag weg (de gedeelde blijven staan).
+      const col = await withReadConnection(async (c) => (await c.query('SELECT client_id FROM marketing.content_columns WHERE id=$1 AND workspace_id=$2', [req.params.id, wsId])).rows[0]);
+      if (!col) return res.status(404).json({ error: 'Kolom niet gevonden' });
+      if (col.client_id == null) {
+        const shared = await withReadConnection(async (c) => (await c.query('SELECT COUNT(*)::int AS n FROM marketing.content_columns WHERE workspace_id=$1 AND client_id IS NULL', [wsId])).rows[0].n);
+        if (shared <= 1) return res.status(400).json({ error: 'Er moet minstens een kolom overblijven die op het bord van alle klanten staat' });
+      }
+    } else {
+      const cnt = await withReadConnection(async (c) => (await c.query('SELECT COUNT(*)::int AS n FROM marketing.content_columns WHERE workspace_id=$1', [wsId])).rows[0].n);
+      if (cnt <= 1) return res.status(400).json({ error: 'Er moet minstens een kolom overblijven' });
+    }
     const done = await withWriteConnection(async (c) => (await c.query(
       'DELETE FROM marketing.content_columns WHERE id=$1 AND workspace_id=$2 RETURNING id', [req.params.id, wsId]
     )).rows[0]);
