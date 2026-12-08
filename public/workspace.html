@@ -796,6 +796,12 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
               <button class="btn btn-primary" onclick="saveClient()">Wijzigingen opslaan</button>
             </div>
           </div>
+          <div class="card" id="dfCrmCard" style="max-width:580px;margin-top:16px;display:none">
+            <div style="font-size:14px;font-weight:700;margin-bottom:2px">Koppeling met het CRM</div>
+            <div style="color:var(--muted);font-size:13px;margin-bottom:10px">Praktijkcode van deze klant in het CRM (bijv. 9D4BEF). Nodig voor "Van advertentie tot lid" in de Campagne-assistent. Alleen de superadmin kan dit instellen; een praktijk hangt aan één klant.</div>
+            <div id="dfCrmMsg" class="inline-msg"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap"><input id="dfCrmCode" maxlength="12" placeholder="Praktijkcode" style="flex:1;min-width:160px;text-transform:uppercase"><button class="btn btn-ghost" type="button" onclick="dfSaveCrm()">Opslaan</button></div>
+          </div>
           <div class="card" id="dfPinnedCard" style="max-width:580px;margin-top:16px;display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
             <div><div style="font-size:14px;font-weight:700;margin-bottom:2px">Op hoofd-overzicht tonen</div>
             <div style="color:var(--muted);font-size:13px">Toon de cijfers van deze klant op de hoofd-overzichtspagina, in plaats van alle klanten samen. Er kan er maar één tegelijk vastgepind staan.</div></div>
@@ -2556,6 +2562,9 @@ function renderClientDetail(c){
     var gl=document.getElementById('dfGoals'); if(gl)gl.style.pointerEvents=infoRO?'none':'';
   }
   var ncb=document.getElementById('newCampBtn'); if(ncb)ncb.style.display=infoRO?'none':'';
+  // Koppeling met het CRM: alleen zichtbaar voor de superadmin.
+  var crm=document.getElementById('dfCrmCard'); if(crm)crm.style.display=IS_SUPER?'':'none';
+  var crmIn=document.getElementById('dfCrmCode'); if(crmIn)crmIn.value=c.praktijk_code||''; hideMsg('dfCrmMsg');
   document.getElementById('dDeleteBtn').style.display=isOwnerMgr?'':'none';
   document.getElementById('tabIntegrations').style.display=isOwnerMgr?'':'none';
   document.getElementById('tabCampaigns').style.display=isOwnerMgr?'':'none';
@@ -3883,6 +3892,8 @@ var CA_NIVEAU={hoog:{txt:'Direct doen',kl:'#dc2626',bg:'rgba(220,38,38,.12)'},aa
 var CA_TABS={
   campagnes:{titel:'Campagnes',knop:'Controleer de campagnes',bezig:'De campagnes worden bekeken...',url:'campaign-assistant',
     uitleg:function(n){return 'Bekijkt de campagnes en advertenties van '+n+' over de gekozen periode, vergelijkt ze met de even lange periode ervoor en zegt wat er opvalt en wat je kunt doen.';}},
+  leads:{titel:'Leads',knop:'Controleer de leads',bezig:'De uitgaven en de leads in het CRM worden bekeken...',url:'lead-funnel',
+    uitleg:function(n){return 'Van advertentie tot lid: zet de uitgaven aan advertenties van '+n+' naast wat er met de leads gebeurt (benaderd, afspraak, lid). Alleen aantallen, geen namen of telefoonnummers.';}},
   organisch:{titel:'Organisch',knop:'Controleer de organische posts',bezig:'De planning en de Instagram-cijfers worden bekeken...',url:'organic-assistant',
     uitleg:function(n){return 'Controleert de contentplanning van '+n+' (gaan de ingeplande posts lukken, staat er genoeg klaar, wacht er iets op de klant) en de Instagram-resultaten van de gekozen periode.';}}
 };
@@ -3894,7 +3905,7 @@ function caOpen(tab){
   body.innerHTML='<div style="margin-bottom:12px"><a href="#" onclick="admRenderList();return false;" style="font-size:13px;color:var(--muted)">&larr; Terug naar de Ad Machine</a></div>'
     +'<div class="card" style="max-width:720px">'
     +'<div style="font-size:18px;font-weight:800;margin-bottom:10px">Campagne-assistent</div>'
-    +'<div style="display:flex;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:14px">'+tabBtn('campagnes')+tabBtn('organisch')+'</div>'
+    +'<div style="display:flex;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:14px">'+tabBtn('campagnes')+tabBtn('organisch')+tabBtn('leads')+'</div>'
     +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:12px">'+t.uitleg(naam)+'</div>'
     +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px"><span style="font-size:13px;font-weight:600">Periode:</span>'
     +[7,14,21,28].map(function(n){var on=(n===CA_DAGEN);return '<button type="button" onclick="caSetDagen('+n+')" style="padding:7px 13px;font-size:13px;font-weight:700;border-radius:20px;cursor:pointer;border:1px solid '+(on?'var(--accent)':'var(--line)')+';background:'+(on?'var(--accent)':'transparent')+';color:'+(on?'#fff':'inherit')+'">'+n+' dagen</button>';}).join('')
@@ -3917,6 +3928,36 @@ function caOverzicht(rows,dagen){
     return '<tr style="border-top:1px solid var(--line);font-size:12.5px'+(sub?'':';font-weight:700')+'"><td style="padding:6px;'+(sub?'padding-left:18px;':'')+'">'+(sub?'&#8627; ':'')+esc(x.naam||'')+' '+st(x.status)+'</td><td '+td+'>'+e(x.besteed)+'</td><td '+td+'>'+n(x.vertoningen)+'</td><td '+td+'>'+n(x.klikken)+'</td><td '+td+'>'+pct(x.ctr)+'</td><td '+td+'>'+e(x.cpc)+'</td><td '+td+'>'+n(x.leads)+'</td><td '+td+'>'+e(x.cpl)+'</td></tr>';};
   var body=rows.map(function(c){return row(c,false)+(c.advertenties||[]).map(function(a){return row(a,true);}).join('');}).join('');
   return '<div class="card" style="margin-top:6px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Overzicht per campagne en advertentie <span style="font-weight:400;font-size:12.5px;color:var(--muted)">(afgelopen '+dagen+' dagen, ook gepauzeerde advertenties)</span></div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:640px">'+th+body+'</table></div></div>';
+}
+// Van advertentie tot lid: trechter deze periode tegen de periode ervoor, en per campagne.
+function caTrechter(d,dagen){
+  if(!d||!d.trechter)return '';
+  var t=d.trechter, nu=t.nu||{}, ev=t.ervoor||{};
+  var e=function(v){return v==null?'-':('&euro; '+Number(v).toFixed(2).replace('.',','));};
+  var n=function(v){return v==null?'-':Number(v).toLocaleString('nl-NL');};
+  var per=function(sp,x){return (sp==null||!x)?'-':e(sp/x);};
+  var r=function(lbl,a,b,sub){return '<tr style="border-top:1px solid var(--line);font-size:13px'+(sub?';color:var(--muted)':'')+'"><td style="padding:6px">'+lbl+'</td><td style="padding:6px;text-align:right;font-weight:700">'+a+'</td><td style="padding:6px;text-align:right;color:var(--muted)">'+b+'</td></tr>';};
+  var h='<div class="card" style="margin-top:6px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Van advertentie tot lid <span style="font-weight:400;font-size:12.5px;color:var(--muted)">(leads die in de periode binnenkwamen; een deel kan nog lid worden)</span></div>'
+    +'<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:420px"><tr style="color:var(--muted);font-size:11.5px;text-align:right"><th style="text-align:left;padding:6px"></th><th style="padding:6px">Afgelopen '+dagen+' dagen</th><th style="padding:6px">Periode ervoor</th></tr>'
+    +r('Besteed aan advertenties',e(nu.besteed),'-')
+    +r('Leads in het CRM',n(nu.leads),n(ev.leads))
+    +r('Leads volgens Meta',n(t.leads_meta),'-',true)
+    +r('Benaderd',n(nu.benaderd),n(ev.benaderd))
+    +r('Afspraak',n(nu.afspraak),n(ev.afspraak))
+    +r('Lid geworden',n(nu.lid),n(ev.lid))
+    +r('Geen interesse',n(nu.geen_interesse),n(ev.geen_interesse))
+    +r('Kosten per lead',per(nu.besteed,nu.leads),'-')
+    +r('Kosten per afspraak',per(nu.besteed,nu.afspraak),'-')
+    +r('Kosten per nieuw lid',per(nu.besteed,nu.lid),'-')
+    +'</table></div></div>';
+  var cs=Array.isArray(d.campagnes)?d.campagnes.filter(function(c){return c.leads||c.besteed;}):[];
+  if(cs.length){
+    h+='<div class="card" style="margin-top:10px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Per campagne <span style="font-weight:400;font-size:12.5px;color:var(--muted)">(alleen leads met een campagnecode in de link)</span></div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:560px">'
+      +'<tr style="color:var(--muted);font-size:11.5px;text-align:right"><th style="text-align:left;padding:6px">Campagne</th><th style="padding:6px">Besteed</th><th style="padding:6px">Leads</th><th style="padding:6px">Afspraak</th><th style="padding:6px">Lid</th><th style="padding:6px">Per lid</th></tr>'
+      +cs.map(function(c){return '<tr style="border-top:1px solid var(--line);font-size:12.5px"><td style="padding:6px">'+esc(c.naam||'')+'</td><td style="padding:6px;text-align:right">'+e(c.besteed)+'</td><td style="padding:6px;text-align:right">'+n(c.leads)+'</td><td style="padding:6px;text-align:right">'+n(c.afspraak)+'</td><td style="padding:6px;text-align:right">'+n(c.lid)+'</td><td style="padding:6px;text-align:right">'+per(c.besteed,c.lid)+'</td></tr>';}).join('')
+      +'</table></div></div>';
+  }
+  return h;
 }
 async function caRun(){
   if(!CURRENT_CLIENT)return;
@@ -3952,7 +3993,7 @@ async function caRun(){
         +(p.actie?'<div style="font-size:14px;line-height:1.55;margin-top:8px"><strong>Wat kun je doen:</strong> '+esc(p.actie)+'</div>':'')
         +todo+'</div>';
     }).join('');
-    if(out)out.innerHTML=head+items+(tab==='campagnes'?caOverzicht(d.overzicht,(d.periode&&d.periode.dagen)||dagen):'');
+    if(out)out.innerHTML=head+items+(tab==='campagnes'?caOverzicht(d.overzicht,(d.periode&&d.periode.dagen)||dagen):'')+(tab==='leads'?caTrechter(d,(d.periode&&d.periode.dagen)||dagen):'');
   }catch(e){ if(CA_TAB===tab){ if(out)out.innerHTML=''; if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.'; } }
   finally{ if(CA_TAB===tab&&btn){btn.disabled=false;btn.textContent='Opnieuw controleren';} }
 }
@@ -6526,6 +6567,16 @@ async function dfUploadLogo(input){
 async function dfRemoveLogo(){
   if(!CURRENT_CLIENT||!confirm('Logo van deze klant verwijderen?'))return;
   try{await dfSaveLogo('');}catch(e){showMsg('dEditMsg',false,'Netwerkfout.');}
+}
+async function dfSaveCrm(){
+  if(!CURRENT_CLIENT||!IS_SUPER)return;
+  var v=(document.getElementById('dfCrmCode').value||'').trim().toUpperCase();
+  try{
+    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id,{method:'PATCH',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({praktijk_code:v})});
+    var d=await r.json().catch(function(){return {};});
+    if(r.ok&&d.success){CURRENT_CLIENT=d.client;showMsg('dfCrmMsg',true,v?'Gekoppeld aan praktijk '+v+'.':'Koppeling verwijderd.');}
+    else showMsg('dfCrmMsg',false,(d&&d.error)||'Opslaan mislukt.');
+  }catch(e){showMsg('dfCrmMsg',false,'Netwerkfout.');}
 }
 async function saveClient(){
   if(!CURRENT_CLIENT)return; hideMsg('dEditMsg');
