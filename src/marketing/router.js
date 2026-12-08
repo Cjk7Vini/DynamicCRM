@@ -714,9 +714,126 @@ router.post('/api/mkt/auth/login', mktLoginLimiter, async (req, res) => {
       return req.session.save(() => res.json({ success: true, platformAdmin: true, email: admin.email }));
     }
 
-    return res.status(401).json({ error: 'Onjuiste inloggegevens' });
+    // 3) Mislukt: zeg zo precies mogelijk waarom (verzoek eigenaar, december 2026; een klant kreeg
+    // "Onjuiste inloggegevens" terwijl de browser het wachtwoord van zijn dashboard-account invulde).
+    // De rem (mktLoginLimiter, 10 per 15 minuten per IP) blijft gelden. Oude, algemene melding:
+    // MKT_LOGIN_GENERIC=1.
+    if (process.env.MKT_LOGIN_GENERIC === '1') return res.status(401).json({ error: 'Onjuiste inloggegevens' });
+    const reason = await loginFailReason(em, password, accs, admin);
+    return res.status(401).json(reason);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// Waarom lukte inloggen niet? Alleen aangeroepen als zowel het marketing-account als de
+// platform-admin is afgewezen. "Niet actief" en "dit is je dashboard-wachtwoord" alleen als het
+// ingevulde wachtwoord bij dat account hoort (zonder het juiste wachtwoord verklappen we dat niet).
+async function loginFailReason(em, password, accs, admin) {
+  const wrongPw = { code: 'wrong_password', error: 'Het wachtwoord is onjuist. Vult je browser misschien een ander opgeslagen wachtwoord in? Typ het wachtwoord dan zelf.' };
+  try {
+    // Wachtwoord van het dashboard-account (public.users) ingevuld in plaats van dat van de workspace?
+    const dash = await withReadConnection(async (c) => (await c.query(
+      `SELECT password_hash FROM public.users WHERE email=$1 AND active=TRUE AND (banned IS NULL OR banned=FALSE) AND password_hash IS NOT NULL LIMIT 3`, [em]
+    )).rows);
+    const isDashPw = async () => {
+      for (const u of dash) { if (await bcrypt.compare(password, u.password_hash)) return true; }
+      return false;
+    };
+    if (accs.length) {
+      if (!admin && await isDashPw()) {
+        return { code: 'dashboard_password', error: 'Dit is het wachtwoord van je dashboard-account. Voor de workspace heb je een eigen wachtwoord. Vult je browser het automatisch in? Typ dan het workspace-wachtwoord zelf.' };
+      }
+      return wrongPw;
+    }
+    // Geen actief marketing-account: bestaat er wel een dat uit staat?
+    const off = await withReadConnection(async (c) => (await c.query(
+      `SELECT password_hash FROM marketing.accounts WHERE email=$1 AND (active=false OR banned=true) LIMIT 5`, [em]
+    )).rows);
+    for (const o of off) {
+      if (o.password_hash && await bcrypt.compare(password, o.password_hash)) {
+        return { code: 'inactive', error: 'Dit account staat uit. Neem contact op met je bureau.' };
+      }
+    }
+    if (off.length || admin) return wrongPw;
+    return { code: 'no_account', error: 'Er is geen workspace-account met dit e-mailadres. Controleer het adres, of vraag je bureau om een account.' };
+  } catch (e) {
+    return { error: 'Onjuiste inloggegevens' };
+  }
+}
+
+// Eigen wachtwoord wijzigen (elk account met een eigen workspace-login, ook klant-logins).
+// Vraagt het huidige wachtwoord. Eén e-mailadres in meerdere werkplekken deelt één wachtwoord
+// (zelfde hash, zie de login); die rijen gaan dus samen mee, anders kon je niet meer inloggen.
+const mktPwChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  skip: () => process.env.MKT_LOGIN_LIMIT === '0',
+  message: { error: 'Te veel pogingen. Probeer het over 15 minuten opnieuw.' },
+});
+router.post('/api/mkt/auth/change-password', mktPwChangeLimiter, requireMktSession, async (req, res) => {
+  try {
+    const m = req.session.mkt;
+    if (m.platformAdmin || !m.accountId) return res.status(400).json({ error: 'Je logt in met je dashboard-account. Dat wachtwoord wijzig je niet hier.' });
+    const { current, next } = req.body || {};
+    if (!current || !next) return res.status(400).json({ error: 'Vul je huidige en je nieuwe wachtwoord in.' });
+    if (!validPassword(next)) return res.status(400).json({ error: 'Nieuw wachtwoord: minimaal 8 tekens, met een hoofdletter, een kleine letter en een cijfer.' });
+    if (String(next) === String(current)) return res.status(400).json({ error: 'Het nieuwe wachtwoord is hetzelfde als het huidige.' });
+    const acc = await withReadConnection(async (c) => (await c.query(
+      `SELECT id, email, password_hash FROM marketing.accounts
+        WHERE id=$1 AND active=true AND (banned IS NULL OR banned=false)`, [m.accountId]
+    )).rows[0]);
+    if (!acc) return res.status(401).json({ error: 'Account niet gevonden. Log opnieuw in.' });
+    if (!(await bcrypt.compare(String(current), acc.password_hash))) return res.status(400).json({ error: 'Je huidige wachtwoord is onjuist.' });
+    const hash = await bcrypt.hash(String(next), SALT_ROUNDS);
+    const n = await withWriteConnection(async (c) => (await c.query(
+      `UPDATE marketing.accounts SET password_hash=$1 WHERE email=$2 AND password_hash=$3`,
+      [hash, acc.email, acc.password_hash]
+    )).rowCount);
+    if (!n) return res.status(409).json({ error: 'Je wachtwoord is net op een andere plek gewijzigd. Log opnieuw in.' });
+    // Bevestiging per mail naar het e-mailadres van het account (beveiliging: wijzigt iemand
+    // anders het wachtwoord, dan weet de eigenaar het meteen). Op de achtergrond: lukt de mail
+    // niet, dan blijft het wijzigen gewoon gelukt. Uit: MKT_PW_MAIL=0.
+    const mail = pwChangedMailOn();
+    if (mail) sendPwChangedMail(acc.email).catch((e) => console.warn('[mkt] mail wachtwoord gewijzigd mislukt:', e && e.message));
+    res.json({ success: true, mail });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Mailfunctie komt van server.js (sendMailResilient, dezelfde SMTP als de andere mails).
+let _mktMailer = null;
+export function setMktMailer(fn) { _mktMailer = typeof fn === 'function' ? fn : null; }
+const MKT_SUPPORT_EMAIL_DEFAULT = 'cruz@dynamic-health-consultancy.nl';
+function mktSupportEmail() {
+  const e = String(process.env.MKT_SUPPORT_EMAIL || '').trim();
+  return /^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/.test(e) ? e : MKT_SUPPORT_EMAIL_DEFAULT;
+}
+function pwChangedMailOn() {
+  return process.env.MKT_PW_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+function mailEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+async function sendPwChangedMail(email) {
+  const when = new Date().toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const support = mktSupportEmail();
+  const mailto = 'mailto:' + support +
+    '?subject=' + encodeURIComponent('Wachtwoord gewijzigd, maar dat was ik niet') +
+    '&body=' + encodeURIComponent('Het wachtwoord van mijn workspace-account (' + email + ') is gewijzigd op ' + when + ', maar dat heb ik niet gedaan.');
+  const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
+  const from = fromAddr ? `"Marketing Studio" <${fromAddr}>` : undefined;
+  const text = `Hallo,\n\nHet wachtwoord van je workspace-account (${email}) is gewijzigd op ${when}.\n\n` +
+    `Was jij dit? Dan hoef je niets te doen.\n\n` +
+    `Was jij dit niet? Neem dan direct contact op met support: ${support}\n\nMarketing Studio`;
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1f2937;max-width:520px">` +
+    `<p>Hallo,</p>` +
+    `<p>Het wachtwoord van je workspace-account (<strong>${mailEsc(email)}</strong>) is gewijzigd op <strong>${mailEsc(when)}</strong>.</p>` +
+    `<p>Was jij dit? Dan hoef je niets te doen.</p>` +
+    `<p>Was jij dit niet? Neem dan direct contact op met support.</p>` +
+    `<p style="margin:22px 0"><a href="${mailEsc(mailto)}" style="display:inline-block;background:#0e7490;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 20px;border-radius:8px">Neem direct contact op met support</a></p>` +
+    `<p style="font-size:13px;color:#6b7280">Werkt de knop niet? Mail naar <a href="mailto:${mailEsc(support)}">${mailEsc(support)}</a>.</p>` +
+    `<p>Marketing Studio</p></div>`;
+  return _mktMailer({ ...(from ? { from } : {}), to: email, subject: 'Je wachtwoord is gewijzigd', text, html });
+}
 
 // Kies een workspace na inloggen, als hetzelfde e-mailadres in meerdere
 // workspaces bestaat. Alleen mogelijk vanuit de 'pending'-staat die de login

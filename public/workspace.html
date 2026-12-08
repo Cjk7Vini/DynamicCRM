@@ -349,9 +349,10 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
       <svg id="wsChipCaret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex:none;display:none"><path d="M6 9l6 6 6-6"/></svg>
     </div>
     <div id="profileMenu" style="display:none;margin:-8px 4px 10px;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;overflow:hidden">
-      <a onclick="navTo('wssettings');toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer">Instellingen</a>
-      <a onclick="navTo('beheer');toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer;border-top:1px solid var(--line)">Beheer</a>
-      <a onclick="openTrelloImport();toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer;border-top:1px solid var(--line)">Trello-bord importeren</a>
+      <a class="pm-mgr" onclick="navTo('wssettings');toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer">Instellingen</a>
+      <a class="pm-mgr" onclick="navTo('beheer');toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer;border-top:1px solid var(--line)">Beheer</a>
+      <a class="pm-mgr" onclick="openTrelloImport();toggleProfileMenu(true)" style="display:block;padding:9px 12px;font-size:13px;cursor:pointer;border-top:1px solid var(--line)">Trello-bord importeren</a>
+      <a id="pmAccount" onclick="openAccountSettings();toggleProfileMenu(true)" style="display:none;padding:9px 12px;font-size:13px;cursor:pointer;border-top:1px solid var(--line)">Wachtwoord wijzigen</a>
     </div>
     <div id="platformBar" style="display:none;margin:-6px 4px 12px"><a onclick="switchWorkspace()" style="font-size:12px;color:var(--accent-2);cursor:pointer;font-weight:600">&#8592; Alle workspaces</a></div>
     <div class="nav-label">Werkplek</div>
@@ -1522,7 +1523,10 @@ async function doLogin(){
     if(r.ok&&d.success){
       if(d.needsWorkspace){ showClientPicker(d.choices, email); }
       else { await bootstrap(); }
-    } else {msg.className='msg err';msg.textContent=d.error||'Inloggen mislukt.';}
+    } else {
+      msg.className='msg err';msg.textContent=d.error||'Inloggen mislukt.';
+      if(d.code==='wrong_password'||d.code==='dashboard_password'){var pf=document.getElementById('password'); pf.value=''; pf.focus();}
+    }
   }catch(e){msg.className='msg err';msg.textContent='Geen verbinding. Probeer opnieuw.';}
   btn.disabled=false; btn.textContent='Inloggen';
 }
@@ -1590,8 +1594,16 @@ async function bootstrap(){
   var isOwnerMgr=(ME.role==='owner'||ME.role==='manager'||ME.role==='platform_admin');
   CAN_MANAGE_WS=isOwnerMgr;
   document.getElementById('navWsSettings').style.display=isOwnerMgr?'':'none'; // ook in de zijbalk, naast het profiel-menu (Instellingen)
-  document.getElementById('wsChipCaret').style.display=isOwnerMgr?'':'none';
-  document.getElementById('wsChip').style.cursor=isOwnerMgr?'pointer':'default';
+  // Profielmenu linksboven: eigenaar/manager krijgen het beheer, elk account met een eigen
+  // workspace-login (ook een klant) kan daar het eigen wachtwoord wijzigen. Een platform-admin
+  // logt in met het dashboard-wachtwoord en krijgt die optie niet.
+  HAS_OWN_LOGIN=!IS_PLATFORM;
+  document.querySelectorAll('#profileMenu .pm-mgr').forEach(function(el){el.style.display=isOwnerMgr?'block':'none';});
+  var pma=document.getElementById('pmAccount');
+  if(pma){ pma.style.display=HAS_OWN_LOGIN?'block':'none'; pma.textContent=isOwnerMgr?'Wachtwoord wijzigen':'Instellingen'; pma.style.borderTop=isOwnerMgr?'1px solid var(--line)':'none'; }
+  var menuOn=isOwnerMgr||HAS_OWN_LOGIN;
+  document.getElementById('wsChipCaret').style.display=menuOn?'':'none';
+  document.getElementById('wsChip').style.cursor=menuOn?'pointer':'default';
   CLIENT_MODE = (ME.role==='client');
   if(CLIENT_MODE){ enterClientMode(); return; }
   navTo('overzicht');
@@ -1870,11 +1882,68 @@ function navTo(view){
 }
 // Profiel-menu (linksboven): Instellingen + Beheer. Alleen voor eigenaar/manager/platform.
 var CAN_MANAGE_WS=false;
+var HAS_OWN_LOGIN=false;
 function toggleProfileMenu(forceClose){
-  if(!CAN_MANAGE_WS)return;
+  if(!CAN_MANAGE_WS&&!HAS_OWN_LOGIN)return;
   var m=document.getElementById('profileMenu'); if(!m)return;
   if(forceClose===true){m.style.display='none';return;}
   m.style.display=(m.style.display==='none'||!m.style.display)?'block':'none';
+}
+// ---- Eigen instellingen: wachtwoord wijzigen (elk account met een eigen workspace-login) ----
+function openAccountSettings(){
+  var ov=document.getElementById('accOverlay'); if(ov)ov.remove();
+  ov=document.createElement('div'); ov.id='accOverlay';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:420;padding:16px';
+  ov.onclick=function(e){if(e.target===ov)ov.remove();};
+  var inp='width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--panel-2);color:var(--text);font-size:14px;margin:4px 0 12px';
+  ov.innerHTML='<div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:420px;width:100%;padding:22px;max-height:92vh;overflow:auto">'+
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><h3 style="margin:0;font-size:18px">Instellingen</h3>'+
+    '<span onclick="document.getElementById(\'accOverlay\').remove()" style="cursor:pointer;color:var(--muted);font-size:20px;line-height:1">&times;</span></div>'+
+    '<div class="mut" style="font-size:13px;margin-bottom:16px">Ingelogd als '+esc((ME&&ME.email)||'')+'</div>'+
+    '<form onsubmit="saveOwnPassword();return false" autocomplete="on">'+
+    '<input type="email" autocomplete="username" value="'+esc((ME&&ME.email)||'')+'" style="display:none" readonly>'+
+    '<div style="font-weight:600;font-size:14px;margin-bottom:8px">Wachtwoord wijzigen</div>'+
+    '<label style="font-size:13px">Huidig wachtwoord</label><input id="accPwCur" type="password" autocomplete="current-password" style="'+inp+'">'+
+    '<label style="font-size:13px">Nieuw wachtwoord</label><input id="accPwNew" type="password" autocomplete="new-password" style="'+inp+'">'+
+    '<label style="font-size:13px">Nieuw wachtwoord herhalen</label><input id="accPwNew2" type="password" autocomplete="new-password" style="'+inp+'">'+
+    '<div class="mut" style="font-size:12px;margin:-4px 0 12px">Minimaal 8 tekens, met een hoofdletter, een kleine letter en een cijfer.</div>'+
+    '<div id="accPwMsg" style="display:none;padding:9px 12px;border-radius:9px;font-size:13px;margin-bottom:12px"></div>'+
+    '<button type="submit" class="btn btn-primary" id="accPwBtn" style="width:100%">Wachtwoord opslaan</button>'+
+    '</form></div>';
+  document.body.appendChild(ov);
+  setTimeout(function(){var f=document.getElementById('accPwCur'); if(f)f.focus();},30);
+}
+// Bevestiging na het wijzigen: popup met Sluiten, gaat na 7 seconden vanzelf dicht.
+var _PW_POP_T=null;
+function closePwChangedPopup(){ if(_PW_POP_T){clearTimeout(_PW_POP_T);_PW_POP_T=null;} var ov=document.getElementById('accOverlay'); if(ov)ov.remove(); }
+function showPwChangedPopup(mailed){
+  var ov=document.getElementById('accOverlay'); if(!ov)return;
+  ov.onclick=function(e){if(e.target===ov)closePwChangedPopup();};
+  ov.innerHTML='<div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:400px;width:100%;padding:26px 22px;text-align:center">'+
+    '<div style="width:52px;height:52px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;margin:0 auto 14px">'+
+    '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg></div>'+
+    '<h3 style="margin:0 0 8px;font-size:18px">Je wachtwoord is gewijzigd</h3>'+
+    '<div class="mut" style="font-size:14px;line-height:1.5;margin-bottom:18px">Gebruik voortaan het nieuwe wachtwoord om in te loggen.'+
+    (mailed?' Je ontvangt hierover ook een bevestiging per mail.':'')+'</div>'+
+    '<button class="btn btn-primary" id="accPwClose" style="width:100%" onclick="closePwChangedPopup()">Sluiten</button></div>';
+  if(_PW_POP_T)clearTimeout(_PW_POP_T);
+  _PW_POP_T=setTimeout(closePwChangedPopup,7000);
+}
+function pwRuleOk(p){return typeof p==='string'&&p.length>=8&&/[A-Z]/.test(p)&&/[a-z]/.test(p)&&/[0-9]/.test(p);}
+async function saveOwnPassword(){
+  var cur=document.getElementById('accPwCur').value, nw=document.getElementById('accPwNew').value, nw2=document.getElementById('accPwNew2').value;
+  if(!cur||!nw||!nw2){showMsg('accPwMsg',false,'Vul alle drie de velden in.');return;}
+  if(!pwRuleOk(nw)){showMsg('accPwMsg',false,'Nieuw wachtwoord: minimaal 8 tekens, met een hoofdletter, een kleine letter en een cijfer.');return;}
+  if(nw!==nw2){showMsg('accPwMsg',false,'De twee nieuwe wachtwoorden zijn niet gelijk.');return;}
+  if(nw===cur){showMsg('accPwMsg',false,'Het nieuwe wachtwoord is hetzelfde als het huidige.');return;}
+  var btn=document.getElementById('accPwBtn'); btn.disabled=true; btn.textContent='Bezig...';
+  try{
+    var r=await fetch('/api/mkt/auth/change-password',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({current:cur,next:nw})});
+    var d={}; try{d=await r.json();}catch(e){}
+    if(r.ok&&d.success){ showPwChangedPopup(!!d.mail); return; }
+    showMsg('accPwMsg',false,d.error||'Opslaan is niet gelukt.');
+  }catch(e){ showMsg('accPwMsg',false,'Geen verbinding. Probeer opnieuw.'); }
+  btn.disabled=false; btn.textContent='Wachtwoord opslaan';
 }
 // ---- Trello-bord importeren (JSON-export van Trello) ----
 var _TI={cards:null,board:''};
