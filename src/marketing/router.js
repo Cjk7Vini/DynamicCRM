@@ -5272,6 +5272,66 @@ async function callClaude(system, userText, maxTokens = 1500) {
   return text;
 }
 
+// Claude met de webzoekfunctie (server-tool van Anthropic, draait bij Anthropic). Gebruikt voor de
+// concurrentie-analyse: websites, aanbod, prijzen en reviews van concurrenten opzoeken.
+// Geeft { text, sources } terug: alleen de eindtekst (na de laatste zoekactie) en de gebruikte bronnen.
+// Uitzetten: MKT_ADM_WEBSEARCH=0 (dan wordt callClaude gebruikt, zonder internet).
+function admWebSearchOn() { return process.env.MKT_ADM_WEBSEARCH !== '0'; }
+async function callClaudeWeb(system, userText, maxTokens = 8000, maxSearches = 5) {
+  const key = String(process.env.ANTHROPIC_API_KEY || '').trim();
+  if (!key) throw new Error('AI is niet geconfigureerd (ANTHROPIC_API_KEY ontbreekt in Render)');
+  const tools = [{ type: 'web_search_20260318', name: 'web_search', max_uses: maxSearches }];
+  const messages = [{ role: 'user', content: userText }];
+  let container = null; let data = null;
+  // pause_turn: het antwoord ongewijzigd terugsturen; de server gaat verder waar hij was. Max 5 keer.
+  for (let round = 0; round < 6; round++) {
+    const body = { model: CLAUDE_MODEL, max_tokens: maxTokens, thinking: { type: 'adaptive' }, system, tools, messages };
+    if (container) body.container = container;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 180000);
+    let resp;
+    try {
+      resp = await fetch(ANTHROPIC_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      throw new Error(e && e.name === 'AbortError' ? 'De analyse duurde te lang. Probeer het opnieuw.' : 'AI-verzoek mislukt: ' + (e && e.message ? e.message : 'netwerkfout'));
+    } finally { clearTimeout(timer); }
+    if (!resp.ok) {
+      let detail = '';
+      try { const j = await resp.json(); detail = (j && j.error && j.error.message) || ''; } catch (_) { /* geen json */ }
+      throw new Error('AI-verzoek mislukt (' + resp.status + ')' + (detail ? ': ' + detail : ''));
+    }
+    data = await resp.json();
+    if (data && data.container && data.container.id) container = data.container.id; // laatste container bewaren
+    if (data.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: data.content || [] });
+  }
+  if (!data) throw new Error('AI gaf geen antwoord');
+  if (data.stop_reason === 'pause_turn') throw new Error('De analyse kwam niet af. Probeer het opnieuw.');
+  if (data.stop_reason === 'refusal') throw new Error('De AI kon deze analyse niet maken. Probeer een andere omschrijving.');
+  const parts = Array.isArray(data.content) ? data.content : [];
+  // Alleen de tekst na de laatste zoekactie (ervoor staat soms "ik zoek even...").
+  let last = -1;
+  parts.forEach((p, k) => { if (p && (p.type === 'server_tool_use' || p.type === 'web_search_tool_result')) last = k; });
+  const finalParts = parts.slice(last + 1).filter((p) => p && p.type === 'text');
+  const useParts = finalParts.length ? finalParts : parts.filter((p) => p && p.type === 'text');
+  // Een bron splitst de tekst in losse blokken: aan elkaar plakken zonder extra regel.
+  const text = useParts.map((p) => p.text || '').join('').trim();
+  if (!text) throw new Error('AI gaf een leeg antwoord terug');
+  const seen = new Set(); const sources = [];
+  const add = (url, title) => {
+    const u = String(url || '');
+    if (!/^https?:\/\//i.test(u) || seen.has(u) || sources.length >= 12) return;
+    seen.add(u); sources.push({ url: u, title: String(title || '').slice(0, 200) });
+  };
+  useParts.forEach((p) => (Array.isArray(p.citations) ? p.citations : []).forEach((c) => add(c && c.url, c && c.title)));
+  return { text, sources };
+}
+
 // Haalt het eerste JSON-object uit een tekst (Claude zet er soms uitleg omheen).
 function extractJson(text) {
   const s = String(text || '');
@@ -6221,23 +6281,28 @@ const ADM_COMMON = [
 const ADSKILLS = {
   'concurrentie-analyse': {
     title: 'Concurrentie-analyse',
-    desc: 'Zie welke invalshoeken in de markt al bezet zijn en waar het gat zit, op basis van wat jij in de Meta Ad Library ziet.',
-    note: 'Twee manieren: zoek hieronder automatisch in de Meta Ad Library (vult de observaties voor je in), of open de Ad Library zelf en plak handmatig wat je ziet (welke advertenties lopen, hoe lang al, welke invalshoeken en teksten). De analyse werkt op wat er in het observaties-veld staat.',
-    maxTokens: 2200,
+    desc: 'Zie wie er in jouw markt adverteert, wat ze aanbieden en waar jouw kans ligt. Met de gratis advertentiebibliotheek van Meta en wat Claude zelf op internet opzoekt.',
+    note: '',
+    maxTokens: 8000,
+    webSearch: true, // Claude zoekt zelf op internet (websites, aanbod, prijzen, reviews); uit met MKT_ADM_WEBSEARCH=0
     fields: [
-      { name: 'concurrent', label: 'Concurrent of markt', type: 'text', required: true, ph: 'bv. fysiotherapie Zeeland, of een concurrentnaam' },
-      { name: 'observaties', label: 'Wat je in de Ad Library ziet', type: 'textarea', ph: 'Welke advertenties lopen er, hoe lang al, welke invalshoeken, welke teksten op beeld, welke formats...' },
+      { name: 'concurrent', label: 'Wie wil je bekijken?', type: 'text', required: true, ph: 'Bijv. Fysio Goes, of: fysiotherapie Goes' },
+      { name: 'observaties', label: 'Wat je in de Ad Library zag (mag leeg)', type: 'textarea', ph: 'Plak hier de teksten van de advertenties die je zag. Hoe lang lopen ze al? Wat staat er op het beeld?' },
     ],
     system: [
-      'Je bent een ervaren Nederlandse ads-strateeg die concurrentie in kaart brengt.',
+      'Je bent een ervaren Nederlandse ads-strateeg die de concurrentie in kaart brengt voor een lokale ondernemer.',
       'Het kernidee: een advertentie die al weken of maanden draait kost elke dag geld, dus looptijd is het beste publieke signaal voor wat werkt.',
-      'Je werkt met de aangeleverde observaties (automatisch uit de Ad Library opgehaald of handmatig geplakt). Vraag om meer observaties als het te dun is, maar lever met wat er ligt een zo scherp mogelijke analyse.',
+      'Er zijn twee bronnen:',
+      '1. De advertenties: alleen uit de geplakte observaties uit de Meta Ad Library. Op internet kun je die advertenties niet zien. Zijn er geen observaties, zeg dan in één zin dat de advertenties niet zijn bekeken, en verzin nooit advertenties.',
+      '2. Internet: gebruik de zoekfunctie (als die er is) om de concurrent of de markt in Nederland op te zoeken: websites, aanbod, prijzen, acties, proefles of intake, openingstijden en reviews (bijv. Google-reviews). Zoek in het Nederlands. Noem bij wat je vond kort waar het vandaan komt (de naam van de website).',
+      'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, leg een vakterm meteen uit.',
       'Structuur van je antwoord:',
-      '1. Wie er adverteert en wat opvalt.',
-      '2. Welke creatives het langst lijken te lopen en waarom dat een signaal is.',
-      '3. Welke invalshoeken (pijn, verlangen, vijand, bewijs, mechanisme, herkenning, status) al bezet zijn.',
-      '4. Welke invalshoek vrij ligt (de witte plek) en waarom die kans biedt.',
-      '5. Een concreet advies welke hoek de gebruiker zou pakken om zich te onderscheiden.',
+      '## In het kort (precies 3 punten: wat valt op, waar ligt de kans, wat doe je nu).',
+      '## Wie er adverteert en wat ze aanbieden.',
+      '## Wat lijkt te werken (langst lopende advertenties en waarom dat een signaal is; alleen als er observaties zijn).',
+      '## Welke invalshoeken al bezet zijn (pijn, verlangen, vijand, bewijs, mechanisme, herkenning, status).',
+      '## De vrije plek: welke invalshoek nog niemand pakt en waarom dat een kans is.',
+      '## Advies: welke hoek de gebruiker pakt en een voorbeeld van een eerste zin voor een advertentie.',
     ].concat(ADM_COMMON).join('\n'),
   },
   'advertentieconcept': {
@@ -6517,6 +6582,11 @@ router.post('/api/mkt/clients/:clientId/ai/admachine', requireMkt, async (req, r
       userText += '\n\nHet eerste script dat de gebruiker heeft gezien:\n' + previous;
     }
 
+    // Concurrentie-analyse: Claude zoekt daarbij zelf op internet (uit met MKT_ADM_WEBSEARCH=0).
+    if (skill.webSearch && admWebSearchOn()) {
+      const r = await callClaudeWeb(system, userText, skill.maxTokens || 8000, 5);
+      return res.json({ success: true, output: r.text, sources: r.sources, web: true, phased: false, fase: '' });
+    }
     const raw = await callClaude(system, userText, skill.maxTokens || 2000);
     res.json({ success: true, output: raw, phased: !!skill.phased, fase: fase || (skill.phased ? 'eerste' : '') });
   } catch (e) { res.status(400).json({ error: e.message }); }

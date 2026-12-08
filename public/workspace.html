@@ -3771,6 +3771,7 @@ function admOpen(key){
   var body=document.getElementById('admBody'); if(!body)return;
   var s=(ADM_CONFIG||[]).filter(function(x){return x.key===key;})[0]; if(!s)return;
   ADM_LAST_OUTPUT='';
+  if(key==='concurrentie-analyse'){ admOpenConcurrentie(s); return; }
   var note=s.note?'<div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin:0 0 14px;padding:10px 12px;background:var(--accent-soft);border-radius:8px">'+esc(s.note)+'</div>':'';
   var fields=(s.fields||[]).map(admField).join('');
   var adLib='';
@@ -3792,6 +3793,45 @@ function admOpen(key){
     +'</div>'
     +'<div id="admOutput" style="margin-top:16px"></div>';
 }
+// Concurrentie-analyse in drie simpele stappen: wie, de gratis Ad Library van Meta, plakken.
+// Claude zoekt daarnaast zelf op internet naar websites, aanbod, prijzen en reviews.
+function admOpenConcurrentie(s){
+  var body=document.getElementById('admBody'); if(!body)return;
+  var step=function(n,title,inner){
+    return '<div style="display:flex;gap:14px;align-items:flex-start;margin-bottom:18px">'
+      +'<div style="flex:none;width:34px;height:34px;border-radius:50%;background:var(--accent);color:#fff;font-weight:800;font-size:16px;display:flex;align-items:center;justify-content:center">'+n+'</div>'
+      +'<div style="flex:1;min-width:0"><div style="font-size:15.5px;font-weight:700;margin:5px 0 8px">'+title+'</div>'+inner+'</div></div>';
+  };
+  var inp='width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:inherit;font-size:15px;font-family:inherit';
+  body.innerHTML='<div style="margin-bottom:12px"><a href="#" onclick="admRenderList();return false;" style="font-size:13px;color:var(--muted)">&larr; Terug naar de Ad Machine</a></div>'
+    +'<div class="card" style="max-width:680px">'
+    +'<div style="font-size:18px;font-weight:800;margin-bottom:4px">'+esc(s.title)+'</div>'
+    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:20px">'+esc(s.desc)+'</div>'
+    +step(1,'Wie wil je bekijken?',
+      '<input id="adm_concurrent" type="text" placeholder="Bijv. Fysio Goes, of: fysiotherapie Goes" style="'+inp+'">'
+      +'<div style="font-size:12.5px;color:var(--muted);margin-top:6px">Een naam van een concurrent, of je vak plus je plaats.</div>')
+    +step(2,'Bekijk hun advertenties',
+      '<button type="button" class="btn btn-primary" onclick="admOpenAdLibrary()" style="padding:11px 18px;font-size:14.5px">Open de advertenties van Meta</button>'
+      +'<div style="font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5">Gratis, van Meta zelf. Er opent een nieuw tabblad met alle advertenties die nu lopen. Kopieer de teksten van de advertenties. Let vooral op advertenties die al lang lopen: die werken.</div>'
+      +'<div id="admLibMsg" style="font-size:12.5px;color:#dc2626;margin-top:6px"></div>')
+    +step(3,'Plak hier wat je zag',
+      '<textarea id="adm_observaties" rows="7" placeholder="Plak hier de teksten van de advertenties. Mag ook leeg: dan kijkt Claude alleen op internet." style="'+inp+';resize:vertical"></textarea>')
+    +'<div id="admMsg" style="font-size:13px;color:#dc2626;margin:0 0 10px"></div>'
+    +'<button class="btn btn-primary" id="admRunBtn" data-label="Maak de analyse" onclick="admRun(\'concurrentie-analyse\',\'\')" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">Maak de analyse</button>'
+    +'<div style="font-size:12.5px;color:var(--muted);margin-top:8px;text-align:center">Claude zoekt ook zelf op internet naar hun websites, prijzen en reviews. Dit duurt ongeveer een minuut.</div>'
+    +'</div>'
+    +'<div id="admOutput" style="margin-top:16px;max-width:680px"></div>';
+  setTimeout(function(){var el=document.getElementById('adm_concurrent');if(el)el.focus();},50);
+}
+// Opent de openbare Ad Library van Meta (gratis, zonder API of account) met de zoekterm en Nederland.
+function admOpenAdLibrary(){
+  var el=document.getElementById('adm_concurrent'), msg=document.getElementById('admLibMsg');
+  var q=(el&&el.value||'').trim();
+  if(msg)msg.textContent='';
+  if(!q){ if(msg)msg.textContent='Vul eerst bij stap 1 in wie je wilt bekijken.'; if(el)el.focus(); return; }
+  var url='https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=NL&q='+encodeURIComponent(q)+'&search_type=keyword_unordered&media_type=all';
+  window.open(url,'_blank','noopener');
+}
 async function admRun(key,fase){
   var s=(ADM_CONFIG||[]).filter(function(x){return x.key===key;})[0]; if(!s||!CURRENT_CLIENT)return;
   var msg=document.getElementById('admMsg'); if(msg)msg.textContent='';
@@ -3799,8 +3839,9 @@ async function admRun(key,fase){
   (s.fields||[]).forEach(function(f){ var el=document.getElementById('adm_'+f.name); if(el)brief[f.name]=el.value; });
   var out=document.getElementById('admOutput');
   var btn=document.getElementById('admRunBtn');
+  var btnLabel=(btn&&btn.getAttribute('data-label'))||'Genereren';
   if(btn){btn.disabled=true;btn.textContent='Claude werkt...';}
-  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px">Claude werkt aan '+esc(s.title.toLowerCase())+'...</div>';
+  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>Claude werkt aan '+esc(s.title.toLowerCase())+'...'+(key==='concurrentie-analyse'?' Dit duurt ongeveer een minuut.':'')+'</div>';
   try{
     var payload={skill:key,brief:brief};
     if(fase){payload.fase=fase; if(fase==='varianten')payload.previous=ADM_LAST_OUTPUT;}
@@ -3816,12 +3857,18 @@ async function admRun(key,fase){
     if(s.phased && fase!=='varianten'){
       extra='<div style="margin-top:14px"><button class="btn btn-ghost" onclick="admRun(\''+escJs(key)+'\',\'varianten\')">Genereer 4 extra varianten</button></div>';
     }
+    // Bronnen van internet (concurrentie-analyse): klikbaar, alleen http(s).
+    var srcs=(Array.isArray(d.sources)?d.sources:[]).filter(function(x){return x&&/^https?:\/\//i.test(String(x.url||''));});
+    if(srcs.length){
+      extra+='<div style="margin-top:18px;border-top:1px solid var(--line);padding-top:10px"><div style="font-size:12.5px;font-weight:700;color:var(--muted);margin-bottom:6px">Bronnen op internet</div>'
+        +srcs.map(function(x){return '<div style="font-size:12.5px;margin-bottom:3px"><a href="'+esc(x.url)+'" target="_blank" rel="noopener" style="color:var(--accent-2)">'+esc(x.title||x.url)+'</a></div>';}).join('')+'</div>';
+    }
     if(out)out.innerHTML='<div class="card">'+admMd(d.output||'')+extra+'</div>';
   }catch(e){
     if(out)out.innerHTML='';
     if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.';
   }finally{
-    if(btn){btn.disabled=false;btn.textContent='Genereren';}
+    if(btn){btn.disabled=false;btn.textContent=btnLabel;}
   }
 }
 // ---- Ad Machine: automatisch zoeken in de Meta Ad Library ----
