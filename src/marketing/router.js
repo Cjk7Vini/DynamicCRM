@@ -847,6 +847,20 @@ function mktClientAllowed(req, clientId) {
   if (!mktClientLocked(req)) return true;
   return String(clientId) === String(mktLockedClientId(req));
 }
+// Superadmin in de workspace (platform-admin met het superadmin-adres).
+function mktIsSuper(req) { const m = req.session && req.session.mkt; return !!(m && m.platformAdmin && String(m.email || '').toLowerCase() === MKT_SUPERADMIN_EMAIL); }
+// Koppeling klant <-> praktijk in het CRM (migratie 038). Zonder migratie: geen koppeling.
+let _hasClientCrm = null;
+async function clientCrmAvailable() {
+  if (_hasClientCrm === true) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema='marketing' AND table_name='clients' AND column_name='praktijk_code'"
+    )).rows);
+    if (r.length > 0) _hasClientCrm = true;
+    return r.length > 0;
+  } catch (_) { return false; }
+}
 // Klant-login ziet de volledige workspace van de eigen klant (behalve Koppelingen en Ad Machine),
 // campagnes alleen bekijken. Uitzetten: MKT_CLIENT_FULL=0 (dan weer de oude, beperkte weergave).
 function clientFullOn() { return process.env.MKT_CLIENT_FULL !== '0'; }
@@ -1047,6 +1061,21 @@ router.patch('/api/mkt/clients/:id', requireMkt, async (req, res) => {
     if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten om klanten te beheren' });
     const b = req.body || {};
     const sets = [], vals = []; let i = 1;
+    // Praktijk in het CRM koppelen (migratie 038): alleen de superadmin, de code moet bestaan
+    // en mag niet al aan een andere klant hangen (in welke werkplek dan ook).
+    if (b.praktijk_code !== undefined) {
+      if (!mktIsSuper(req)) return res.status(403).json({ error: 'Alleen de superadmin kan een praktijk koppelen' });
+      if (!(await clientCrmAvailable())) return res.status(503).json({ error: 'Nog niet ingeschakeld: draai eerst migratie 038 in Neon.' });
+      const code = String(b.praktijk_code || '').trim().toUpperCase();
+      if (code) {
+        if (!/^[A-Z0-9]{3,12}$/.test(code)) return res.status(400).json({ error: 'Ongeldige praktijkcode' });
+        const exists = await withReadConnection(async (c) => (await c.query('SELECT 1 FROM public.praktijken WHERE code=$1', [code])).rows[0]);
+        if (!exists) return res.status(400).json({ error: 'Deze praktijkcode bestaat niet in het CRM' });
+        const taken = await withReadConnection(async (c) => (await c.query('SELECT id FROM marketing.clients WHERE praktijk_code=$1 AND id<>$2', [code, req.params.id])).rows[0]);
+        if (taken) return res.status(409).json({ error: 'Deze praktijk is al aan een andere klant gekoppeld' });
+      }
+      sets.push(`praktijk_code=$${i++}`); vals.push(code || null);
+    }
     const map = { name: 'name', contact_name: 'contact_name', contact_email: 'contact_email', website: 'website', brand_color: 'brand_color', notes: 'notes' };
     for (const k of Object.keys(map)) {
       if (b[k] !== undefined) { sets.push(`${map[k]}=$${i++}`); vals.push(b[k] === '' ? null : b[k]); }
@@ -6782,6 +6811,59 @@ function organicSignals(input, norms) {
   if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De planning en de resultaten zien er normaal uit.', actie: 'Geen actie nodig.' });
   return out.slice(0, 15);
 }
+// Van advertentie tot lid: telt de leads van een praktijk in de trechter, met de definities van
+// het dashboard (lid = funnel_stage won of status Lid Geworden, enzovoort). Pure functie.
+function leadFunnelCount(rows) {
+  const c = { leads: 0, benaderd: 0, afspraak: 0, lid: 0, geen_interesse: 0, via_meta: 0, met_campagne: 0, reactie_uren: [] };
+  for (const r of rows || []) {
+    c.leads += 1;
+    const st = String(r.status || '');
+    const lid = r.funnel_stage === 'won' || st === 'Lid Geworden';
+    const lost = r.funnel_stage === 'lost' || st === 'Geen interesse';
+    const afspraak = lid || !!r.appointment_datetime || !!r.appointment_date || st === 'Afspraak Gepland' || st === 'Geweest';
+    const eerste = r.contacted_at || r.eerste_poging || null;
+    const benaderd = afspraak || lost || !!eerste || Number(r.pogingen) > 0 || (st && st.toLowerCase() !== 'nieuw');
+    if (benaderd) c.benaderd += 1;
+    if (afspraak) c.afspraak += 1;
+    if (lid) c.lid += 1;
+    if (lost) c.geen_interesse += 1;
+    if (r.fbclid || /facebook|instagram|meta|fb|ig/i.test(String(r.utm_source || ''))) c.via_meta += 1;
+    if (r.utm_campaign) c.met_campagne += 1;
+    if (eerste && r.aangemaakt_op) {
+      const h = (new Date(eerste).getTime() - new Date(r.aangemaakt_op).getTime()) / 3600000;
+      if (Number.isFinite(h) && h >= 0) c.reactie_uren.push(h);
+    }
+  }
+  return c;
+}
+// input: { dagen, linked, spend (euro of null), metaLeads (aantal of null), cur (leadFunnelCount), prev (leadFunnelCount), open:[{binnen, uren}], tracked (utm-kolommen aanwezig) }
+function leadFunnelSignals(input, norms = CAMP_NORMS) {
+  const out = []; const add = (o) => out.push(o);
+  const dagen = input.dagen || 28; const inP = 'de afgelopen ' + dagen + ' dagen';
+  if (!input.linked) { add({ id: 'niet_gekoppeld', niveau: 'info', titel: 'Deze klant is nog niet gekoppeld aan een praktijk in het CRM', uitleg: 'Zonder koppeling kan de assistent de leads, afspraken en leden niet zien.', actie: 'De superadmin vult bij Gegevens de praktijkcode in.' }); return out; }
+  const c = input.cur || leadFunnelCount([]); const p = input.prev || leadFunnelCount([]);
+  const spend = input.spend == null ? null : Number(input.spend);
+  const pct = (a, b) => (b > 0 ? Math.round(a / b * 100) : null);
+  const open = input.open || [];
+  if (open.length) add({ id: 'onbehandeld', niveau: 'hoog', titel: open.length === 1 ? 'Een lead is nog niet opgepakt' : open.length + ' leads zijn nog niet opgepakt', uitleg: 'Deze leads zijn al langer dan een dag binnen, maar er is nog geen belpoging of afspraak geregistreerd. Elke lead heeft geld gekost.', actie: 'Bel ze vandaag. Zijn ze wel gebeld, registreer de belpoging dan in het dashboard, anders kloppen de cijfers niet.', posts: open.slice(0, 5).map((x) => ({ titel: 'Lead binnen op ' + x.binnen, wanneer: Math.round(x.uren / 24) + ' dagen geleden' })) });
+  if (spend != null && spend >= norms.cpl && c.leads === 0) add({ id: 'geen_leads_crm', niveau: 'hoog', titel: 'Geld uitgegeven, maar geen enkele lead in het CRM', uitleg: 'In ' + inP + ' is ' + eur(spend) + ' aan advertenties uitgegeven, maar er kwam geen lead van deze praktijk binnen.', actie: 'Open de link uit de advertentie, vul het formulier zelf in en kijk of de lead in het dashboard verschijnt. Gaat de advertentie naar een andere pagina dan het formulier, dan komt er niets binnen.', cijfers: { besteed: eur(spend), leads: 0 } });
+  if (input.metaLeads != null && c.leads >= 3 && input.metaLeads === 0) add({ id: 'meta_telt_niet', niveau: 'aandacht', titel: 'Meta telt de leads niet', uitleg: 'Het CRM heeft ' + c.leads + ' leads, maar Meta telt er 0. Dan weet Meta niet welke mensen een aanvraag doen en kan de campagne niet goed leren.', actie: 'Controleer of het Lead-event van de bedankpagina in Meta binnenkomt (Gebeurtenissenbeheer) en of de campagne op dat event optimaliseert.', cijfers: { leads_crm: c.leads, leads_meta: 0 } });
+  else if (input.metaLeads != null && input.metaLeads >= 3 && c.leads === 0) add({ id: 'crm_mist', niveau: 'hoog', titel: 'Meta telt leads die niet in het CRM staan', uitleg: 'Meta telt ' + input.metaLeads + ' leads, maar in het CRM staat er geen enkele. Mogelijk gebruikt de campagne een formulier binnen Facebook of Instagram, of een ander formulier.', actie: 'Kijk bij de advertentieset waar de leads terechtkomen (Website of Instant formulier).', cijfers: { leads_meta: input.metaLeads, leads_crm: 0 } });
+  const lidRate = pct(c.lid, c.leads); const lidRatePrev = pct(p.lid, p.leads);
+  if (lidRate != null && lidRatePrev != null && p.leads >= 5 && lidRatePrev > 0 && lidRate <= lidRatePrev * 0.7) add({ id: 'lid_daling', niveau: 'aandacht', titel: 'Minder leads worden lid', uitleg: 'Van de leads in ' + inP + ' werd ' + lidRate + '% lid, tegen ' + lidRatePrev + '% in de periode ervoor. Let op: leads van de laatste dagen kunnen nog lid worden.', actie: 'Kijk waar het stokt: worden ze gebeld, komen ze op afspraak, en wat zeggen ze in het gesprek?', cijfers: { lid_nu: lidRate + '%', lid_ervoor: lidRatePrev + '%' } });
+  if (c.benaderd >= 5 && c.geen_interesse / c.benaderd >= 0.5) add({ id: 'geen_interesse', niveau: 'aandacht', titel: 'Meer dan de helft heeft geen interesse', uitleg: c.geen_interesse + ' van de ' + c.benaderd + ' benaderde leads hebben geen interesse.', actie: 'Vraag na waarom (prijs, afstand, verkeerde verwachting door de advertentie?) en pas zo nodig de advertentie of het aanbod aan.', cijfers: { geen_interesse: c.geen_interesse, benaderd: c.benaderd } });
+  const rs = c.reactie_uren.slice().sort((a, b) => a - b);
+  if (rs.length >= 3) {
+    const med = rs[Math.floor(rs.length / 2)];
+    if (med > 24) add({ id: 'traag', niveau: 'aandacht', titel: 'Leads worden laat gebeld', uitleg: 'Meestal zit er meer dan een dag tussen de aanvraag en het eerste contact (middelste waarde: ' + Math.round(med) + ' uur). Hoe sneller, hoe groter de kans op een afspraak.', actie: 'Spreek af dat nieuwe leads dezelfde dag worden gebeld.', cijfers: { reactietijd: Math.round(med) + ' uur' } });
+  }
+  if (spend != null && c.lid > 0) add({ id: 'kosten_lid', niveau: 'info', titel: 'Kosten per nieuw lid: ' + eur(spend / c.lid), uitleg: 'In ' + inP + ': ' + eur(spend) + ' besteed, ' + c.leads + ' leads, ' + c.afspraak + ' afspraken en ' + c.lid + ' nieuwe leden.', actie: 'Vergelijk dit met wat een lid oplevert; zo weet je of de campagne loont.', cijfers: { per_lead: c.leads ? eur(spend / c.leads) : '-', per_afspraak: c.afspraak ? eur(spend / c.afspraak) : '-', per_lid: eur(spend / c.lid) } });
+  if (input.tracked && c.leads >= 3 && c.met_campagne / c.leads < 0.5) add({ id: 'utm', niveau: 'info', titel: 'Van de meeste leads is niet bekend via welke campagne ze kwamen', uitleg: 'Maar ' + c.met_campagne + ' van de ' + c.leads + ' leads hebben een campagnenaam. Daardoor kan per campagne niet worden gezien welke leden oplevert.', actie: 'Zet in de link van elke advertentie de UTM-codes, bijvoorbeeld ?utm_source=meta&utm_campaign={{campaign.id}}.' });
+  const order = { hoog: 0, aandacht: 1, goed: 2, info: 3 };
+  out.sort((x, y) => order[x.niveau] - order[y.niveau]);
+  if (!out.length) out.push(c.leads ? { id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'Alle leads zijn opgepakt en de cijfers zijn vergelijkbaar met de periode ervoor.', actie: 'Geen actie nodig.' } : { id: 'geen_data', niveau: 'info', titel: 'Geen leads in deze periode', uitleg: 'In ' + inP + ' kwam er geen lead binnen en is er niets (of weinig) uitgegeven.', actie: 'Kies een langere periode.' });
+  return out.slice(0, 15);
+}
 // Telt de cijfers van een insights-regel op naar het formaat van campaignSignals.
 function campAssistRow(r) {
   let landing = 0;
@@ -6925,6 +7007,109 @@ router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, async (r
     const punten = organicSignals({ now, plan, ig, dagen }, norms);
     const ex = await assistExplain('de organische Instagram-content en de contentplanning van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
     res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Van advertentie tot lid: uitgaven in Meta naast de leads, afspraken en leden van de gekoppelde
+// praktijk in het CRM (alleen lezen). Geen namen, e-mail of telefoon: alleen aantallen en datums.
+// Alleen het team; de praktijk koppelt de superadmin (migratie 038). Uit: MKT_LEADFUNNEL=0.
+function leadFunnelOn() { return process.env.MKT_LEADFUNNEL !== '0'; }
+async function leadRowsFor(code, sinceYmd, untilYmd) {
+  // Amsterdamse daggrenzen; [since 00:00, until+1 00:00).
+  const base = `SELECT l.id, l.aangemaakt_op, l.status, l.funnel_stage, l.appointment_datetime, l.appointment_date, l.contacted_at,
+      (SELECT MIN(bp.aangemaakt_op) FROM belpogingen bp WHERE bp.lead_id = l.id) AS eerste_poging,
+      (SELECT COUNT(*) FROM belpogingen bp WHERE bp.lead_id = l.id)::int AS pogingen%EXTRA%
+    FROM public.leads l
+   WHERE l.praktijk_code = $1
+     AND l.aangemaakt_op >= ($2::date::timestamp AT TIME ZONE 'Europe/Amsterdam')
+     AND l.aangemaakt_op < (($3::date + 1)::timestamp AT TIME ZONE 'Europe/Amsterdam')`;
+  try {
+    return { rows: await withReadConnection(async (c) => (await c.query(base.replace('%EXTRA%', ', l.utm_source, l.utm_campaign, l.fbclid'), [code, sinceYmd, untilYmd])).rows), tracked: true };
+  } catch (_) {
+    // Zonder migratie 035 (geen utm-kolommen): dezelfde telling zonder campagnegegevens.
+    return { rows: await withReadConnection(async (c) => (await c.query(base.replace('%EXTRA%', ''), [code, sinceYmd, untilYmd])).rows), tracked: false };
+  }
+}
+router.post('/api/mkt/clients/:clientId/lead-funnel', requireMkt, async (req, res) => {
+  try {
+    if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
+    if (!leadFunnelOn()) return res.status(503).json({ error: 'Deze functie staat uit.' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const today = agToday();
+    const dagen = assistDays(req.body && req.body.dagen);
+    const period = { since: agAddDays(today, -dagen), until: agAddDays(today, -1), dagen };
+    const prevPeriod = { since: agAddDays(today, -2 * dagen), until: agAddDays(today, -dagen - 1) };
+    let code = null;
+    if (await clientCrmAvailable()) {
+      code = ((await withReadConnection(async (c) => (await c.query('SELECT praktijk_code FROM marketing.clients WHERE id=$1 AND workspace_id=$2', [okClient, wsId])).rows[0])) || {}).praktijk_code || null;
+    }
+    if (!code) {
+      const punten = leadFunnelSignals({ dagen, linked: false });
+      return res.json({ success: true, periode: period, samenvatting: '', ai: false, punten, gekoppeld: false, migratie: await clientCrmAvailable() });
+    }
+    // --- CRM ---
+    const cur = await leadRowsFor(code, period.since, period.until);
+    const prev = await leadRowsFor(code, prevPeriod.since, prevPeriod.until);
+    const curC = leadFunnelCount(cur.rows); const prevC = leadFunnelCount(prev.rows);
+    // Nog niet opgepakt: binnen in de laatste 60 dagen, ouder dan 24 uur, geen contact, geen poging, geen afspraak.
+    let open = [];
+    try {
+      const o = await withReadConnection(async (c) => (await c.query(
+        `SELECT to_char(l.aangemaakt_op AT TIME ZONE 'Europe/Amsterdam', 'DD-MM-YYYY') AS binnen,
+                EXTRACT(EPOCH FROM (now() - l.aangemaakt_op)) / 3600 AS uren
+           FROM public.leads l
+          WHERE l.praktijk_code = $1 AND l.aangemaakt_op > now() - interval '60 days' AND l.aangemaakt_op < now() - interval '24 hours'
+            AND l.contacted_at IS NULL AND l.appointment_datetime IS NULL AND l.appointment_date IS NULL
+            AND COALESCE(l.funnel_stage, '') NOT IN ('won', 'lost')
+            AND lower(COALESCE(l.status, 'nieuw')) = 'nieuw'
+            AND NOT EXISTS (SELECT 1 FROM belpogingen bp WHERE bp.lead_id = l.id)
+          ORDER BY l.aangemaakt_op ASC`, [code]
+      )).rows);
+      open = o.map((r) => ({ binnen: r.binnen, uren: Number(r.uren) || 0 }));
+    } catch (_) { open = []; }
+    // --- Meta: uitgaven en leads van de gekoppelde campagnes, zelfde periode ---
+    let spend = null; let metaLeads = null; let campagnes = [];
+    const creds = await resolveClientMeta(wsId, okClient);
+    let campIds = [];
+    try {
+      campIds = await withReadConnection(async (c) => (await c.query(
+        `SELECT meta_campaign_id FROM marketing.campaign_links WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id IS NOT NULL
+         UNION SELECT meta_campaign_id FROM marketing.campaigns WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id IS NOT NULL`, [wsId, okClient]
+      )).rows.map((r) => String(r.meta_campaign_id)).filter(Boolean));
+    } catch (_) { campIds = []; }
+    if (creds.token && creds.adAccount && campIds.length) {
+      try {
+        const filt = JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campIds }]);
+        const [ins, list] = await Promise.all([
+          graphGetAll(`${creds.adAccount}/insights`, { level: 'campaign', fields: 'campaign_id,spend,actions', time_range: JSON.stringify({ since: period.since, until: period.until }), filtering: filt, access_token: creds.token }),
+          graphGetAll(`${creds.adAccount}/campaigns`, { fields: 'id,name', filtering: filt, access_token: creds.token }),
+        ]);
+        const names = {}; (list.data || []).forEach((x) => { names[String(x.id)] = x.name || ''; });
+        spend = 0; metaLeads = 0;
+        (ins.data || []).forEach((r) => {
+          const sp = parseFloat(r.spend || 0) || 0; const ml = pickLeadCount(r.actions) || 0;
+          spend += sp; metaLeads += ml;
+          campagnes.push({ id: String(r.campaign_id), naam: names[String(r.campaign_id)] || String(r.campaign_id), besteed: Math.round(sp * 100) / 100, leads_meta: ml });
+        });
+        spend = Math.round(spend * 100) / 100;
+      } catch (_) { spend = null; metaLeads = null; campagnes = []; }
+    }
+    // Per campagne (alleen als de lead een utm_campaign heeft die gelijk is aan het ID of de naam).
+    if (cur.tracked && campagnes.length) {
+      const byKey = {};
+      campagnes.forEach((cp) => { byKey[cp.id] = cp; byKey[String(cp.naam).trim().toLowerCase()] = cp; cp.leads = 0; cp.afspraak = 0; cp.lid = 0; });
+      cur.rows.forEach((r) => {
+        const k = String(r.utm_campaign || '').trim(); const cp = byKey[k] || byKey[k.toLowerCase()];
+        if (!cp) return;
+        const one = leadFunnelCount([r]); cp.leads += 1; cp.afspraak += one.afspraak; cp.lid += one.lid;
+      });
+    }
+    const punten = leadFunnelSignals({ dagen, linked: true, spend, metaLeads, cur: curC, prev: prevC, open, tracked: cur.tracked });
+    const strip = (c) => ({ leads: c.leads, benaderd: c.benaderd, afspraak: c.afspraak, lid: c.lid, geen_interesse: c.geen_interesse, via_meta: c.via_meta, met_campagne: c.met_campagne });
+    const trechter = { nu: { ...strip(curC), besteed: spend }, ervoor: strip(prevC), leads_meta: metaLeads };
+    const ex = await assistExplain('de leads van een praktijk, van advertentie tot nieuw lid (uitgaven, leads, belpogingen, afspraken en leden)', period, punten);
+    res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten, gekoppeld: true, trechter, campagnes: cur.tracked ? campagnes : [] });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
