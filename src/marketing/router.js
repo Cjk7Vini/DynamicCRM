@@ -6529,6 +6529,210 @@ router.get('/api/mkt/clients/:clientId/ad-library', requireMkt, async (req, res)
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
+// =======================================================================
+// CAMPAGNE-ASSISTENT (Ad Machine): controleert de gekoppelde campagnes van een klant en
+// zegt in gewone taal wat er opvalt en wat je kunt doen. De punten komen uit vaste
+// controles in de code (dezelfde normen als de workspace bij Campagnes), niet uit de AI.
+// De AI schrijft alleen de uitleg en het advies bij die punten; lukt dat niet, dan
+// blijft de standaardtekst staan. Alleen het team. Uit: MKT_CAMP_ASSIST_AI=0 (zonder AI).
+// =======================================================================
+const CAMP_NORMS = { cpl: 20, cpm: 15, uctr: 2, cpc: 0.65, lpToLead: 3, freq: 3.5 };
+function campAssistAiOn() { return process.env.MKT_CAMP_ASSIST_AI !== '0'; }
+const eur = (v) => '€ ' + Number(v || 0).toFixed(2).replace('.', ',');
+// Pure controle: krijgt de opgehaalde cijfers en geeft de punten terug (getest met stubs).
+// input: { hasAdAccount, linked, tokenExpires (ISO|null), now (ms), campaigns:[{id,name,status,start_time,cur,prev}], ads:[{id,name,campaign_id,status,cur}] }
+// cur/prev: { spend, impressions, reach, linkClicks, uLinkClicks, landing, leads }
+function campaignSignals(input, norms = CAMP_NORMS) {
+  const out = [];
+  const add = (o) => out.push(o);
+  const now = input.now || Date.now();
+  if (input.tokenExpires) {
+    const t = new Date(input.tokenExpires).getTime();
+    if (!isNaN(t) && t < now) add({ id: 'token', niveau: 'hoog', titel: 'De koppeling met Meta is verlopen', uitleg: 'Zonder geldige koppeling kloppen de cijfers niet meer en werkt publiceren niet.', actie: 'Koppel opnieuw via Werkplek-koppeling of Koppelingen.' });
+    else if (!isNaN(t) && t - now < 7 * 86400000) add({ id: 'token', niveau: 'aandacht', titel: 'De koppeling met Meta verloopt binnenkort', uitleg: 'Over minder dan een week stopt de koppeling.', actie: 'Koppel nu alvast opnieuw via Werkplek-koppeling of Koppelingen.' });
+  }
+  if (!input.hasAdAccount) { add({ id: 'geen_account', niveau: 'info', titel: 'Er is geen advertentieaccount gekoppeld', uitleg: 'Zonder advertentieaccount kan de assistent geen campagnes bekijken.', actie: 'Koppel een advertentieaccount bij Koppelingen.' }); return out; }
+  if (!input.linked) { add({ id: 'geen_campagnes', niveau: 'info', titel: 'Er zijn nog geen campagnes aan deze klant gekoppeld', uitleg: 'De assistent bekijkt alleen campagnes die bij deze klant horen.', actie: 'Kies bij Campagnebeheer, "Campagnes koppelen", welke campagnes bij deze klant horen.' }); return out; }
+  const rate = (a, b) => (b > 0 ? a / b : null);
+  const campById = {};
+  (input.campaigns || []).forEach((c) => { campById[String(c.id)] = c; });
+  const minJudge = Math.max(2 * norms.cpl, 30); // pas oordelen over "geen leads" vanaf dit bedrag
+  let anyActive = false;
+  for (const c of input.campaigns || []) {
+    if (c.status !== 'ACTIVE') continue;
+    anyActive = true;
+    const k = c.cur || {}; const pv = c.prev || {};
+    const base = { campagne: c.name || c.id };
+    const spend = Number(k.spend) || 0; const leads = Number(k.leads) || 0;
+    // Net gestart (of nog niet begonnen): nog niet oordelen over "levert niet".
+    const startMs = c.start_time ? new Date(c.start_time).getTime() : null;
+    const fresh = startMs != null && !isNaN(startMs) && now - startMs < 3 * 86400000;
+    if (spend === 0 && !(Number(k.impressions) > 0)) {
+      if (fresh) continue;
+      add({ id: 'levert_niet_' + c.id, niveau: 'aandacht', ...base, titel: 'Campagne staat aan maar levert niet', uitleg: 'De campagne staat op actief, maar heeft de afgelopen 7 dagen niets uitgegeven en niemand bereikt.', actie: 'Kijk in Meta of de advertentiesets en advertenties aan staan, of er budget is en of er een betaalprobleem is.', cijfers: { besteed_7d: eur(0) } });
+      continue;
+    }
+    const cpl = leads > 0 ? spend / leads : null;
+    const prevLeads = Number(pv.leads) || 0; const prevSpend = Number(pv.spend) || 0;
+    const cplPrev = prevLeads > 0 ? prevSpend / prevLeads : null;
+    const freq = rate(Number(k.impressions) || 0, Number(k.reach) || 0);
+    const uctr = Number(k.reach) > 0 ? (Number(k.uLinkClicks) || 0) / Number(k.reach) * 100 : null;
+    const lpLead = Number(k.landing) >= 30 ? leads / Number(k.landing) * 100 : null;
+    const cpm = Number(k.impressions) >= 1000 ? spend / Number(k.impressions) * 1000 : null;
+    let bad = false;
+    if (leads === 0 && spend >= minJudge) {
+      bad = true;
+      add({ id: 'geen_leads_' + c.id, niveau: 'hoog', ...base, titel: 'Geld uitgegeven zonder leads', uitleg: 'De afgelopen 7 dagen is er geld uitgegeven, maar er kwam geen enkele lead binnen.', actie: 'Controleer of het formulier en de pixel werken (doe zelf een testaanvraag) en kijk welke advertentie het geld uitgeeft.', cijfers: { besteed_7d: eur(spend), leads_7d: 0 } });
+    }
+    if (cpl != null && cplPrev != null && prevLeads >= 3 && cpl >= cplPrev * 1.3) {
+      bad = true;
+      add({ id: 'cpl_stijgt_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead flink gestegen', uitleg: 'Een lead kost nu duidelijk meer dan de week ervoor.', actie: 'Kijk of de advertenties uitgekeken raken en zet zo nodig een nieuwe variant aan.', cijfers: { kosten_per_lead_7d: eur(cpl), kosten_per_lead_week_ervoor: eur(cplPrev), leads_7d: leads } });
+    } else if (cpl != null && cpl > norms.cpl && spend >= norms.cpl) {
+      bad = true;
+      add({ id: 'cpl_hoog_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead boven de norm', uitleg: 'Een lead kost meer dan de norm van ' + eur(norms.cpl) + '.', actie: 'Bekijk welke advertentie het duurst is en test een andere invalshoek of beeld.', cijfers: { kosten_per_lead_7d: eur(cpl), leads_7d: leads } });
+    }
+    if (freq != null && freq >= norms.freq) {
+      bad = true;
+      add({ id: 'freq_' + c.id, niveau: 'aandacht', ...base, titel: 'Mensen zien de advertenties te vaak', uitleg: 'Gemiddeld zag iemand de advertenties ' + freq.toFixed(1).replace('.', ',') + ' keer in een week. Dan raken ze uitgekeken.', actie: 'Zet een nieuwe advertentie (nieuw beeld of nieuwe tekst) aan, of maak de doelgroep groter.', cijfers: { frequentie_7d: freq.toFixed(1).replace('.', ',') } });
+    }
+    if (uctr != null && uctr < norms.uctr && Number(k.impressions) >= 1000) {
+      add({ id: 'ctr_' + c.id, niveau: 'aandacht', ...base, titel: 'Weinig mensen klikken op de advertentie', uitleg: 'Minder dan ' + norms.uctr + '% van de mensen die de advertentie zien, klikt erop.', actie: 'Test een sterkere eerste zin of een ander beeld dat meer opvalt.', cijfers: { unieke_ctr_7d: uctr.toFixed(2).replace('.', ',') + '%' } });
+    }
+    if (lpLead != null && lpLead < norms.lpToLead) {
+      add({ id: 'lp_' + c.id, niveau: 'aandacht', ...base, titel: 'Bezoekers van de pagina worden geen lead', uitleg: 'Mensen komen wel op de pagina, maar weinig vullen het formulier in.', actie: 'Kijk of de pagina en het formulier goed werken op een telefoon en of het aanbod duidelijk is.', cijfers: { paginabezoeken_7d: Number(k.landing), leads_7d: leads } });
+    }
+    if (cpm != null && cpm > norms.cpm) {
+      add({ id: 'cpm_' + c.id, niveau: 'aandacht', ...base, titel: 'Adverteren is duur in deze doelgroep', uitleg: 'Duizend vertoningen kosten meer dan de norm van ' + eur(norms.cpm) + '.', actie: 'Overweeg een bredere doelgroep of andere plaatsingen.', cijfers: { cpm_7d: eur(cpm) } });
+    }
+    if (!bad && cpl != null && cpl <= norms.cpl && leads >= 3) {
+      add({ id: 'goed_' + c.id, niveau: 'goed', ...base, titel: 'Campagne loopt goed', uitleg: 'De kosten per lead liggen onder de norm.', actie: 'Laat hem lopen. Wil je meer leads, verhoog het budget dan stap voor stap (hooguit 20% per keer).', cijfers: { kosten_per_lead_7d: eur(cpl), leads_7d: leads } });
+    }
+  }
+  // Advertenties
+  const live = (input.ads || []).filter((a) => campById[String(a.campaign_id)] && campById[String(a.campaign_id)].status === 'ACTIVE');
+  // Alleen advertenties in campagnes die aan staan (een oude, uitgezette campagne is geen probleem).
+  for (const a of live) {
+    const base = { campagne: (campById[String(a.campaign_id)] || {}).name || '', advertentie: a.name || a.id };
+    if (a.status === 'DISAPPROVED') add({ id: 'afgekeurd_' + a.id, niveau: 'hoog', ...base, titel: 'Advertentie afgekeurd door Meta', uitleg: 'Deze advertentie wordt niet getoond.', actie: 'Open de advertentie in Meta, lees de reden en pas tekst of beeld aan.' });
+    else if (a.status === 'WITH_ISSUES') add({ id: 'probleem_' + a.id, niveau: 'hoog', ...base, titel: 'Advertentie heeft een probleem', uitleg: 'Meta meldt een probleem met deze advertentie.', actie: 'Open de advertentie in Meta en los het probleem op.' });
+  }
+  const campLeads = {};
+  live.forEach((a) => { campLeads[a.campaign_id] = (campLeads[a.campaign_id] || 0) + (Number((a.cur || {}).leads) || 0); });
+  let best = null;
+  for (const a of live) {
+    if (a.status !== 'ACTIVE') continue;
+    const k = a.cur || {}; const spend = Number(k.spend) || 0; const leads = Number(k.leads) || 0;
+    const base = { campagne: campById[String(a.campaign_id)].name || '', advertentie: a.name || a.id };
+    if (leads === 0 && spend >= minJudge && (campLeads[a.campaign_id] || 0) > 0) {
+      add({ id: 'ad_geen_leads_' + a.id, niveau: 'aandacht', ...base, titel: 'Advertentie kost geld zonder leads', uitleg: 'Andere advertenties in deze campagne leveren wel leads op, deze niet.', actie: 'Overweeg deze advertentie te pauzeren, zodat het budget naar de advertenties gaat die wel werken.', cijfers: { besteed_7d: eur(spend), leads_7d: 0 } });
+    }
+    if (leads >= 3) { const cpl = spend / leads; if (cpl <= norms.cpl && (!best || cpl < best.cpl)) best = { a, cpl, leads, base }; }
+  }
+  if (best) add({ id: 'beste_' + best.a.id, niveau: 'goed', ...best.base, titel: 'Deze advertentie werkt het best', uitleg: 'Van alle advertenties levert deze de goedkoopste leads op.', actie: 'Gebruik deze invalshoek als basis voor nieuwe varianten.', cijfers: { kosten_per_lead_7d: eur(best.cpl), leads_7d: best.leads } });
+  if (!anyActive && (input.campaigns || []).length) add({ id: 'niets_actief', niveau: 'info', titel: 'Er loopt nu geen campagne', uitleg: 'Alle gekoppelde campagnes staan uit.', actie: 'Zet een campagne aan als er geadverteerd moet worden.' });
+  const order = { hoog: 0, aandacht: 1, goed: 2, info: 3 };
+  out.sort((x, y) => order[x.niveau] - order[y.niveau]);
+  if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De campagnes lopen binnen de normen.', actie: 'Geen actie nodig.' });
+  return out.slice(0, 15);
+}
+// Telt de cijfers van een insights-regel op naar het formaat van campaignSignals.
+function campAssistRow(r) {
+  let landing = 0;
+  if (Array.isArray(r && r.actions)) r.actions.forEach((a) => { if (a && a.action_type === 'landing_page_view') landing += Number(a.value) || 0; });
+  return {
+    spend: parseFloat((r && r.spend) || 0) || 0,
+    impressions: parseInt((r && r.impressions) || 0, 10) || 0,
+    reach: parseInt((r && r.reach) || 0, 10) || 0,
+    linkClicks: parseInt((r && r.inline_link_clicks) || 0, 10) || 0,
+    uLinkClicks: parseInt((r && r.unique_inline_link_clicks) || 0, 10) || 0,
+    landing,
+    leads: pickLeadCount(r && r.actions) || 0,
+  };
+}
+router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (req, res) => {
+  try {
+    if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const creds = await resolveClientMeta(wsId, okClient);
+    // Vervaldatum van het token dat echt gebruikt wordt (klant-token gaat voor werkplek-token).
+    let tokenExpires = null;
+    try {
+      const ci = await withReadConnection(async (c) => (await c.query(
+        'SELECT (meta_access_token IS NOT NULL) AS has_tok, meta_token_expires_at FROM marketing.client_integrations WHERE client_id=$1 AND workspace_id=$2', [okClient, wsId]
+      )).rows[0]) || {};
+      if (ci.has_tok) tokenExpires = ci.meta_token_expires_at || null;
+      else tokenExpires = ((await withReadConnection(async (c) => (await c.query(
+        'SELECT meta_token_expires_at FROM marketing.workspace_integrations WHERE workspace_id=$1', [wsId]
+      )).rows[0])) || {}).meta_token_expires_at || null;
+    } catch (_) { /* vervaldatum optioneel */ }
+    let campIds = [];
+    try {
+      campIds = await withReadConnection(async (c) => (await c.query(
+        `SELECT meta_campaign_id FROM marketing.campaign_links WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id IS NOT NULL
+         UNION
+         SELECT meta_campaign_id FROM marketing.campaigns WHERE workspace_id=$1 AND client_id=$2 AND meta_campaign_id IS NOT NULL`,
+        [wsId, okClient]
+      )).rows.map((r) => String(r.meta_campaign_id)).filter(Boolean));
+    } catch (_) { campIds = []; }
+    const today = agToday();
+    const period = { since: agAddDays(today, -7), until: agAddDays(today, -1) };
+    const prevPeriod = { since: agAddDays(today, -14), until: agAddDays(today, -8) };
+    const input = { hasAdAccount: !!(creds.token && creds.adAccount), linked: campIds.length, tokenExpires, now: Date.now(), campaigns: [], ads: [] };
+    if (input.hasAdAccount && campIds.length) {
+      const token = creds.token; const acct = creds.adAccount;
+      const filt = JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campIds }]);
+      const fields = 'spend,impressions,reach,inline_link_clicks,unique_inline_link_clicks,actions';
+      let list; let cur; let prev; let adIns; let adsList;
+      try {
+        [list, cur, prev, adIns, adsList] = await Promise.all([
+          graphGetAll(`${acct}/campaigns`, { fields: 'id,name,effective_status,start_time', filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/insights`, { level: 'campaign', fields: 'campaign_id,' + fields, time_range: JSON.stringify(period), filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/insights`, { level: 'campaign', fields: 'campaign_id,' + fields, time_range: JSON.stringify(prevPeriod), filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/insights`, { level: 'ad', fields: 'ad_id,campaign_id,' + fields, time_range: JSON.stringify(period), filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/ads`, { fields: 'id,name,effective_status,campaign_id', filtering: filt, access_token: token }),
+        ]);
+      } catch (e) {
+        return res.status(400).json({ error: 'De campagnes konden niet bij Meta worden opgehaald: ' + e.message });
+      }
+      const byCamp = (rows) => { const m = {}; (rows.data || []).forEach((r) => { m[String(r.campaign_id)] = campAssistRow(r); }); return m; };
+      const curM = byCamp(cur); const prevM = byCamp(prev);
+      const adM = {}; (adIns.data || []).forEach((r) => { adM[String(r.ad_id)] = campAssistRow(r); });
+      input.campaigns = (list.data || []).map((c) => ({ id: String(c.id), name: c.name || '', status: c.effective_status || '', start_time: c.start_time || null, cur: curM[String(c.id)] || campAssistRow({}), prev: prevM[String(c.id)] || campAssistRow({}) }));
+      input.ads = (adsList.data || []).map((a) => ({ id: String(a.id), name: a.name || '', campaign_id: String(a.campaign_id), status: a.effective_status || '', cur: adM[String(a.id)] || campAssistRow({}) }));
+    }
+    const punten = campaignSignals(input);
+    let samenvatting = '';
+    let ai = false;
+    // De AI schrijft de uitleg en het advies bij de gevonden punten, in gewone taal.
+    if (campAssistAiOn() && aiConfigured() && punten.length && !(punten.length === 1 && punten[0].niveau === 'info')) {
+      try {
+        const system = [
+          'Je bent een ervaren Nederlandse ads-specialist die de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool) nakijkt.',
+          'Je krijgt een lijst punten die al zijn gevonden met vaste controles, met de cijfers erbij. Verzin geen nieuwe punten en geen cijfers; gebruik alleen wat je krijgt.',
+          'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, geen Engelse vaktermen zonder uitleg.',
+          'Geef terug als JSON, zonder tekst eromheen: {"samenvatting": "2 of 3 zinnen: hoe gaat het en wat is het belangrijkste om te doen", "punten": [{"id": "het id van het punt", "uitleg": "wat er aan de hand is, met de cijfers", "actie": "wat je concreet doet"}]}.',
+          'Neem elk punt over met precies hetzelfde id. Gebruik nooit em-dashes. Noem nooit welke AI of tool je bent.',
+        ].join('\n');
+        const userText = 'Periode: de afgelopen 7 volle dagen (' + period.since + ' t/m ' + period.until + '), vergeleken met de 7 dagen daarvoor.\n\nPunten:\n'
+          + JSON.stringify(punten.map((p) => ({ id: p.id, niveau: p.niveau, titel: p.titel, campagne: p.campagne || null, advertentie: p.advertentie || null, uitleg: p.uitleg, actie: p.actie, cijfers: p.cijfers || null })));
+        const j = extractJson(await callClaude(system, userText, 3000));
+        const byId = {};
+        (Array.isArray(j.punten) ? j.punten : []).forEach((x) => { if (x && x.id) byId[String(x.id)] = x; });
+        punten.forEach((p) => {
+          const x = byId[p.id];
+          if (x && String(x.uitleg || '').trim()) p.uitleg = aiCleanText(x.uitleg, 600);
+          if (x && String(x.actie || '').trim()) p.actie = aiCleanText(x.actie, 400);
+        });
+        samenvatting = aiCleanText(j.samenvatting || '', 600);
+        ai = true;
+      } catch (_) { /* zonder AI: de standaardteksten blijven staan */ }
+    }
+    res.json({ success: true, periode: period, samenvatting, ai, punten });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.post('/api/mkt/clients/:clientId/ai/admachine', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });

@@ -108,6 +108,13 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Toewijzen (agenda, To do, Personen bij een post): teamleden en klant-logins van dezelfde werkplek, nooit accounts van een andere werkplek. Klant-logins zelf kunnen alleen het team kiezen; wie er al op stond blijft staan (agenda: `keepAssignee`, posts: `clientAssignees`; het takenvenster zet zo iemand er als keuze bij, anders wiste opslaan de toewijzing). Terugval: `MKT_ASSIGN_CLIENTS=0`. De lijsten worden bij elke wissel van werkplek leeggemaakt (`bootstrap`), anders bleven namen van de vorige werkplek staan.
 - Later: een abonnementslink (iCal) zodat Google- en Apple-agenda de taken kunnen tonen (eenrichting).
 
+## Ad Machine: Campagne-assistent
+- Eerste kaart in de Ad Machine (`caOpen` / `caRun`), alleen het team. Eén knop "Controleer de campagnes": `POST /api/mkt/clients/:id/campaign-assistant` haalt van de gekoppelde campagnes van de klant (campaign_links en zelf gemaakte campagnes) de laatste 7 volle dagen en de 7 dagen daarvoor op (campagne- en advertentieniveau, plus statussen en de vervaldatum van de koppeling).
+- De punten komen uit vaste controles in de code (`campaignSignals`, normen `CAMP_NORMS`: kosten per lead 20, CPM 15, unieke CTR 2%, LP naar lead 3%, frequentie 3,5 per week): koppeling verlopen of bijna, geld zonder leads (pas vanaf 2x de norm of 30 euro), kosten per lead boven de norm of 30% gestegen, frequentie te hoog, weinig klikken, pagina zet niet om, duur adverteren, campagne staat aan maar levert niet (niet bij een campagne die korter dan 3 dagen loopt), advertentie afgekeurd of met probleem (alleen in campagnes die aan staan), advertentie zonder leads terwijl andere wel leveren, beste advertentie, campagne loopt goed. Max 15 punten, volgorde Direct doen, Let op, Gaat goed, Info.
+- De AI schrijft alleen de samenvatting en de uitleg en het advies bij die punten (JSON per id; onbekende id's worden genegeerd; em-dashes eruit). Lukt de AI niet, dan blijven de standaardteksten staan. Uit: `MKT_CAMP_ASSIST_AI=0`.
+- Per punt "Zet in To do": een taak voor vandaag in de agenda van die klant (prioriteit hoog bij Direct doen).
+- Later: elke ochtend automatisch voor alle klanten (met een melding), als het team dat wil.
+
 ## Geen naam van de AI in beeld
 - In de workspace nooit "Claude" of "Anthropic" tonen (verzoek eigenaar, december 2026). Neutrale tekst: "Er wordt een analyse gemaakt...", "Bezig...", "Analyse", hooguit het label "AI". Foutmeldingen van de AI-dienst gaan eerst door `aiNeutral` (haalt model- en leveranciersnamen weg); "AI-sleutel ontbreekt in Render" in plaats van de naam van de sleutel. In de code (comments, functienamen) mag de naam blijven.
 
