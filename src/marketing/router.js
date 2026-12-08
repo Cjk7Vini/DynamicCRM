@@ -792,9 +792,48 @@ router.post('/api/mkt/auth/change-password', mktPwChangeLimiter, requireMktSessi
       [hash, acc.email, acc.password_hash]
     )).rowCount);
     if (!n) return res.status(409).json({ error: 'Je wachtwoord is net op een andere plek gewijzigd. Log opnieuw in.' });
-    res.json({ success: true });
+    // Bevestiging per mail naar het e-mailadres van het account (beveiliging: wijzigt iemand
+    // anders het wachtwoord, dan weet de eigenaar het meteen). Op de achtergrond: lukt de mail
+    // niet, dan blijft het wijzigen gewoon gelukt. Uit: MKT_PW_MAIL=0.
+    const mail = pwChangedMailOn();
+    if (mail) sendPwChangedMail(acc.email).catch((e) => console.warn('[mkt] mail wachtwoord gewijzigd mislukt:', e && e.message));
+    res.json({ success: true, mail });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// Mailfunctie komt van server.js (sendMailResilient, dezelfde SMTP als de andere mails).
+let _mktMailer = null;
+export function setMktMailer(fn) { _mktMailer = typeof fn === 'function' ? fn : null; }
+const MKT_SUPPORT_EMAIL_DEFAULT = 'cruz@dynamic-health-consultancy.nl';
+function mktSupportEmail() {
+  const e = String(process.env.MKT_SUPPORT_EMAIL || '').trim();
+  return /^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/.test(e) ? e : MKT_SUPPORT_EMAIL_DEFAULT;
+}
+function pwChangedMailOn() {
+  return process.env.MKT_PW_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+function mailEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+async function sendPwChangedMail(email) {
+  const when = new Date().toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const support = mktSupportEmail();
+  const mailto = 'mailto:' + support +
+    '?subject=' + encodeURIComponent('Wachtwoord gewijzigd, maar dat was ik niet') +
+    '&body=' + encodeURIComponent('Het wachtwoord van mijn workspace-account (' + email + ') is gewijzigd op ' + when + ', maar dat heb ik niet gedaan.');
+  const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
+  const from = fromAddr ? `"Marketing Studio" <${fromAddr}>` : undefined;
+  const text = `Hallo,\n\nHet wachtwoord van je workspace-account (${email}) is gewijzigd op ${when}.\n\n` +
+    `Was jij dit? Dan hoef je niets te doen.\n\n` +
+    `Was jij dit niet? Neem dan direct contact op met support: ${support}\n\nMarketing Studio`;
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1f2937;max-width:520px">` +
+    `<p>Hallo,</p>` +
+    `<p>Het wachtwoord van je workspace-account (<strong>${mailEsc(email)}</strong>) is gewijzigd op <strong>${mailEsc(when)}</strong>.</p>` +
+    `<p>Was jij dit? Dan hoef je niets te doen.</p>` +
+    `<p>Was jij dit niet? Neem dan direct contact op met support.</p>` +
+    `<p style="margin:22px 0"><a href="${mailEsc(mailto)}" style="display:inline-block;background:#0e7490;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 20px;border-radius:8px">Neem direct contact op met support</a></p>` +
+    `<p style="font-size:13px;color:#6b7280">Werkt de knop niet? Mail naar <a href="mailto:${mailEsc(support)}">${mailEsc(support)}</a>.</p>` +
+    `<p>Marketing Studio</p></div>`;
+  return _mktMailer({ ...(from ? { from } : {}), to: email, subject: 'Je wachtwoord is gewijzigd', text, html });
+}
 
 // Kies een workspace na inloggen, als hetzelfde e-mailadres in meerdere
 // workspaces bestaat. Alleen mogelijk vanuit de 'pending'-staat die de login

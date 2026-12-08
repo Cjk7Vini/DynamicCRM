@@ -1913,6 +1913,22 @@ function openAccountSettings(){
   document.body.appendChild(ov);
   setTimeout(function(){var f=document.getElementById('accPwCur'); if(f)f.focus();},30);
 }
+// Bevestiging na het wijzigen: popup met Sluiten, gaat na 7 seconden vanzelf dicht.
+var _PW_POP_T=null;
+function closePwChangedPopup(){ if(_PW_POP_T){clearTimeout(_PW_POP_T);_PW_POP_T=null;} var ov=document.getElementById('accOverlay'); if(ov)ov.remove(); }
+function showPwChangedPopup(mailed){
+  var ov=document.getElementById('accOverlay'); if(!ov)return;
+  ov.onclick=function(e){if(e.target===ov)closePwChangedPopup();};
+  ov.innerHTML='<div style="background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:400px;width:100%;padding:26px 22px;text-align:center">'+
+    '<div style="width:52px;height:52px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;margin:0 auto 14px">'+
+    '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg></div>'+
+    '<h3 style="margin:0 0 8px;font-size:18px">Je wachtwoord is gewijzigd</h3>'+
+    '<div class="mut" style="font-size:14px;line-height:1.5;margin-bottom:18px">Gebruik voortaan het nieuwe wachtwoord om in te loggen.'+
+    (mailed?' Je ontvangt hierover ook een bevestiging per mail.':'')+'</div>'+
+    '<button class="btn btn-primary" id="accPwClose" style="width:100%" onclick="closePwChangedPopup()">Sluiten</button></div>';
+  if(_PW_POP_T)clearTimeout(_PW_POP_T);
+  _PW_POP_T=setTimeout(closePwChangedPopup,7000);
+}
 function pwRuleOk(p){return typeof p==='string'&&p.length>=8&&/[A-Z]/.test(p)&&/[a-z]/.test(p)&&/[0-9]/.test(p);}
 async function saveOwnPassword(){
   var cur=document.getElementById('accPwCur').value, nw=document.getElementById('accPwNew').value, nw2=document.getElementById('accPwNew2').value;
@@ -1924,12 +1940,7 @@ async function saveOwnPassword(){
   try{
     var r=await fetch('/api/mkt/auth/change-password',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({current:cur,next:nw})});
     var d={}; try{d=await r.json();}catch(e){}
-    if(r.ok&&d.success){
-      ['accPwCur','accPwNew','accPwNew2'].forEach(function(id){var el=document.getElementById(id); if(el)el.value='';});
-      showMsg('accPwMsg',true,'Je wachtwoord is gewijzigd. Gebruik voortaan het nieuwe wachtwoord om in te loggen.');
-      btn.textContent='Opgeslagen';
-      return;
-    }
+    if(r.ok&&d.success){ showPwChangedPopup(!!d.mail); return; }
     showMsg('accPwMsg',false,d.error||'Opslaan is niet gelukt.');
   }catch(e){ showMsg('accPwMsg',false,'Geen verbinding. Probeer opnieuw.'); }
   btn.disabled=false; btn.textContent='Wachtwoord opslaan';
