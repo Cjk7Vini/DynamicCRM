@@ -5242,9 +5242,14 @@ function aiConfigured() {
 }
 
 // Roept Claude aan en geeft de platte tekst van het antwoord terug.
+// Gebruikers zien nooit welke AI erachter zit: modelnamen en de naam van de leverancier uit
+// foutmeldingen halen voordat ze in de workspace komen.
+function aiNeutral(t) {
+  return String(t || '').replace(/claude[\w.-]*/gi, 'het AI-model').replace(/anthropic/gi, 'de AI-dienst');
+}
 async function callClaude(system, userText, maxTokens = 1500) {
   const key = String(process.env.ANTHROPIC_API_KEY || '').trim();
-  if (!key) throw new Error('AI is niet geconfigureerd (ANTHROPIC_API_KEY ontbreekt in Render)');
+  if (!key) throw new Error('De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render)');
   const resp = await fetch(ANTHROPIC_URL, {
     method: 'POST',
     headers: {
@@ -5263,6 +5268,7 @@ async function callClaude(system, userText, maxTokens = 1500) {
   if (!resp.ok) {
     let detail = '';
     try { const j = await resp.json(); detail = (j && j.error && j.error.message) || ''; } catch (_) { /* geen json */ }
+    detail = aiNeutral(detail);
     throw new Error('AI-verzoek mislukt (' + resp.status + ')' + (detail ? ': ' + detail : ''));
   }
   const data = await resp.json();
@@ -5279,7 +5285,7 @@ async function callClaude(system, userText, maxTokens = 1500) {
 function admWebSearchOn() { return process.env.MKT_ADM_WEBSEARCH !== '0'; }
 async function callClaudeWeb(system, userText, maxTokens = 8000, maxSearches = 5) {
   const key = String(process.env.ANTHROPIC_API_KEY || '').trim();
-  if (!key) throw new Error('AI is niet geconfigureerd (ANTHROPIC_API_KEY ontbreekt in Render)');
+  if (!key) throw new Error('De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render)');
   const tools = [{ type: 'web_search_20260318', name: 'web_search', max_uses: maxSearches }];
   const messages = [{ role: 'user', content: userText }];
   let container = null; let data = null;
@@ -5303,6 +5309,7 @@ async function callClaudeWeb(system, userText, maxTokens = 8000, maxSearches = 5
     if (!resp.ok) {
       let detail = '';
       try { const j = await resp.json(); detail = (j && j.error && j.error.message) || ''; } catch (_) { /* geen json */ }
+      detail = aiNeutral(detail);
       throw new Error('AI-verzoek mislukt (' + resp.status + ')' + (detail ? ': ' + detail : ''));
     }
     data = await resp.json();
@@ -5608,7 +5615,7 @@ router.get('/api/mkt/clients/:clientId/meta/audiences', requireMkt, async (req, 
 router.post('/api/mkt/clients/:clientId/ai/ad-suggestion', requireMkt, async (req, res) => {
   try {
     if (!mktIsOwnerOrManager(req)) return res.status(403).json({ error: 'Alleen eigenaar of manager' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -5794,7 +5801,7 @@ router.post('/api/mkt/clients/:clientId/ai/post-captions', requireMkt, async (re
 router.post('/api/mkt/clients/:clientId/ai/analysis', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -5908,7 +5915,7 @@ router.post('/api/mkt/clients/:clientId/ai/analysis', requireMkt, async (req, re
 router.post('/api/mkt/clients/:clientId/ai/kpi-analysis', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -6053,7 +6060,7 @@ async function aiSumTotal(route, metric, S, U) {
 router.post('/api/mkt/clients/:clientId/ai/organic-analysis', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -6157,7 +6164,7 @@ router.post('/api/mkt/clients/:clientId/ai/organic-analysis', requireMkt, async 
 router.post('/api/mkt/clients/:clientId/ai/audience-analysis', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req) && !mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
@@ -6281,7 +6288,7 @@ const ADM_COMMON = [
 const ADSKILLS = {
   'concurrentie-analyse': {
     title: 'Concurrentie-analyse',
-    desc: 'Zie wie er in jouw markt adverteert, wat ze aanbieden en waar jouw kans ligt. Met de gratis advertentiebibliotheek van Meta en wat Claude zelf op internet opzoekt.',
+    desc: 'Zie wie er in jouw markt adverteert, wat ze aanbieden en waar jouw kans ligt. Met de gratis advertentiebibliotheek van Meta en wat we zelf op internet opzoeken.',
     note: '',
     maxTokens: 8000,
     webSearch: true, // Claude zoekt zelf op internet (websites, aanbod, prijzen, reviews); uit met MKT_ADM_WEBSEARCH=0
@@ -6525,7 +6532,7 @@ router.get('/api/mkt/clients/:clientId/ad-library', requireMkt, async (req, res)
 router.post('/api/mkt/clients/:clientId/ai/admachine', requireMkt, async (req, res) => {
   try {
     if (mktClientLocked(req)) return res.status(403).json({ error: 'Geen toegang' });
-    if (!aiConfigured()) return res.status(503).json({ error: 'AI is nog niet geconfigureerd. Zet ANTHROPIC_API_KEY in Render.' });
+    if (!aiConfigured()) return res.status(503).json({ error: 'De analyse is nog niet ingesteld (AI-sleutel ontbreekt in Render).' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });

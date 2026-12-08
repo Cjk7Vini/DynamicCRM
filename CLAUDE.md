@@ -108,6 +108,9 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Toewijzen (agenda, To do, Personen bij een post): teamleden en klant-logins van dezelfde werkplek, nooit accounts van een andere werkplek. Klant-logins zelf kunnen alleen het team kiezen; wie er al op stond blijft staan (agenda: `keepAssignee`, posts: `clientAssignees`; het takenvenster zet zo iemand er als keuze bij, anders wiste opslaan de toewijzing). Terugval: `MKT_ASSIGN_CLIENTS=0`. De lijsten worden bij elke wissel van werkplek leeggemaakt (`bootstrap`), anders bleven namen van de vorige werkplek staan.
 - Later: een abonnementslink (iCal) zodat Google- en Apple-agenda de taken kunnen tonen (eenrichting).
 
+## Geen naam van de AI in beeld
+- In de workspace nooit "Claude" of "Anthropic" tonen (verzoek eigenaar, december 2026). Neutrale tekst: "Er wordt een analyse gemaakt...", "Bezig...", "Analyse", hooguit het label "AI". Foutmeldingen van de AI-dienst gaan eerst door `aiNeutral` (haalt model- en leveranciersnamen weg); "AI-sleutel ontbreekt in Render" in plaats van de naam van de sleutel. In de code (comments, functienamen) mag de naam blijven.
+
 ## Beveiligingsheaders
 - Tekst in de pagina's altijd via `esc()` (zet ook aanhalingstekens om, dus veilig binnen attributen). Tekst in een JavaScript-string binnen een attribuut (`onclick="f('...')"`) via `escJs()`. Nooit ruwe tekst van gebruikers in HTML plakken.
 - De workspace-login heeft een rem: 10 mislukte pogingen per 15 minuten per IP-adres (geslaagde logins tellen niet). Uitzetten: `MKT_LOGIN_LIMIT=0`.

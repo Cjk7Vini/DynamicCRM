@@ -760,7 +760,7 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
         </div>
         <div id="dAdMachine" style="display:none">
           <div class="section-h"><span class="pill">Ad Machine</span></div>
-          <div style="font-size:13px;color:var(--muted);margin:-4px 0 14px">Creatie en keuring met Claude: van concurrentie-analyse en concept tot hooks, scripts, teksten en de keuring van je ad en landingspagina. Kies een onderdeel.</div>
+          <div style="font-size:13px;color:var(--muted);margin:-4px 0 14px">Creatie en keuring: van concurrentie-analyse en concept tot hooks, scripts, teksten en de keuring van je ad en landingspagina. Kies een onderdeel.</div>
           <div id="admBody"><div class="empty"><span class="ws-spin"></span>Laden...</div></div>
         </div>
         <div id="dInfo">
@@ -3675,8 +3675,8 @@ function renderKpiAnalyseStart(ads){
   var box=document.getElementById('kpiAnalyseBox'); if(!box)return;
   window.__lastAdsData=ads;
   box.innerHTML='<div class="card" style="margin-bottom:16px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(99,102,241,.06),transparent);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">'
-    +'<div><div style="font-size:15px;font-weight:700;margin-bottom:2px">Claude analyse</div>'
-    +'<div style="font-size:13px;color:var(--muted)">Laat Claude de campagnecijfers langs de KPI-normen leggen en de knelpunten benoemen.</div></div>'
+    +'<div><div style="font-size:15px;font-weight:700;margin-bottom:2px">Analyse</div>'
+    +'<div style="font-size:13px;color:var(--muted)">Leg de campagnecijfers langs de KPI-normen en zie meteen de knelpunten.</div></div>'
     +'<button class="btn btn-ghost" style="padding:7px 14px;font-size:13px;white-space:nowrap" onclick="loadKpiAnalyse(window.__lastAdsData,true)">Analyse genereren</button></div>';
 }
 function renderKpiAnalyse(a){
@@ -3691,19 +3691,19 @@ function renderKpiAnalyse(a){
   if(a.analyse&&a.analyse.length)body+='<div style="margin-top:10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.4px">Analyse</div>'+lis(a.analyse);
   if(a.acties&&a.acties.length)body+='<div style="margin-top:10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.4px">Wat je kunt doen</div>'+lis(a.acties);
   box.innerHTML='<div class="card" style="margin-bottom:16px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(99,102,241,.06),transparent)">'
-    +'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px"><div style="display:flex;align-items:center;gap:9px"><span style="font-size:15px;font-weight:700">Claude analyse</span>'+badge+'</div>'
+    +'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px"><div style="display:flex;align-items:center;gap:9px"><span style="font-size:15px;font-weight:700">Analyse</span>'+badge+'</div>'
     +'<button class="btn btn-ghost" style="padding:5px 11px;font-size:12px" onclick="loadKpiAnalyse(window.__lastAdsData,true)">Ververs</button></div>'
     +body+'</div>';
 }
 async function loadKpiAnalyse(ads,force){
   var box=document.getElementById('kpiAnalyseBox'); if(!box||!ads||!CURRENT_CLIENT)return;
   window.__lastAdsData=ads;
-  box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13.5px">Claude analyseert de cijfers...</div>';
+  box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13.5px">Er wordt een analyse gemaakt...</div>';
   var period=wsPeriodLabel();
   try{
     var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/ai/kpi-analysis',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({ads:ads,period:period})});
     var d=await r.json();
-    if(r.status===503){box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13px">Claude-analyse is nog niet geconfigureerd (ANTHROPIC_API_KEY ontbreekt in Render).</div>';return;}
+    if(r.status===503){box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13px">De analyse is nog niet ingesteld.</div>';return;}
     if(!r.ok||!d.success||!d.analysis){box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13px">Analyse niet beschikbaar'+(d&&d.error?': '+esc(d.error):'')+'. <a href="#" onclick="loadKpiAnalyse(window.__lastAdsData,true);return false;">Opnieuw proberen</a></div>';return;}
     renderKpiAnalyse(d.analysis);
   }catch(e){box.innerHTML='<div class="card" style="margin-bottom:16px;color:var(--muted);font-size:13px">Netwerkfout bij de analyse. <a href="#" onclick="loadKpiAnalyse(window.__lastAdsData,true);return false;">Opnieuw proberen</a></div>';}
@@ -3815,10 +3815,10 @@ function admOpenConcurrentie(s){
       +'<div style="font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5">Gratis, van Meta zelf. Er opent een nieuw tabblad met alle advertenties die nu lopen. Kopieer de teksten van de advertenties. Let vooral op advertenties die al lang lopen: die werken.</div>'
       +'<div id="admLibMsg" style="font-size:12.5px;color:#dc2626;margin-top:6px"></div>')
     +step(3,'Plak hier wat je zag',
-      '<textarea id="adm_observaties" rows="7" placeholder="Plak hier de teksten van de advertenties. Mag ook leeg: dan kijkt Claude alleen op internet." style="'+inp+';resize:vertical"></textarea>')
+      '<textarea id="adm_observaties" rows="7" placeholder="Plak hier de teksten van de advertenties. Mag ook leeg: dan wordt alleen op internet gekeken." style="'+inp+';resize:vertical"></textarea>')
     +'<div id="admMsg" style="font-size:13px;color:#dc2626;margin:0 0 10px"></div>'
     +'<button class="btn btn-primary" id="admRunBtn" data-label="Maak de analyse" onclick="admRun(\'concurrentie-analyse\',\'\')" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">Maak de analyse</button>'
-    +'<div style="font-size:12.5px;color:var(--muted);margin-top:8px;text-align:center">Claude zoekt ook zelf op internet naar hun websites, prijzen en reviews. Dit duurt ongeveer een minuut.</div>'
+    +'<div style="font-size:12.5px;color:var(--muted);margin-top:8px;text-align:center">Er wordt ook op internet gezocht naar hun websites, prijzen en reviews. Dit duurt ongeveer een minuut.</div>'
     +'</div>'
     +'<div id="admOutput" style="margin-top:16px;max-width:680px"></div>';
   setTimeout(function(){var el=document.getElementById('adm_concurrent');if(el)el.focus();},50);
@@ -3840,8 +3840,8 @@ async function admRun(key,fase){
   var out=document.getElementById('admOutput');
   var btn=document.getElementById('admRunBtn');
   var btnLabel=(btn&&btn.getAttribute('data-label'))||'Genereren';
-  if(btn){btn.disabled=true;btn.textContent='Claude werkt...';}
-  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>Claude werkt aan '+esc(s.title.toLowerCase())+'...'+(key==='concurrentie-analyse'?' Dit duurt ongeveer een minuut.':'')+'</div>';
+  if(btn){btn.disabled=true;btn.textContent='Bezig...';}
+  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>'+(key==='concurrentie-analyse'?'Er wordt een analyse gemaakt...':('Bezig met '+esc(s.title.toLowerCase())+'...'))+(key==='concurrentie-analyse'?' Dit duurt ongeveer een minuut.':'')+'</div>';
   try{
     var payload={skill:key,brief:brief};
     if(fase){payload.fase=fase; if(fase==='varianten')payload.previous=ADM_LAST_OUTPUT;}
@@ -4410,7 +4410,7 @@ function rptAiReady(){return !!(CURRENT_CLIENT&&window.__rptData&&String(window.
 function aiStatusStyle(s){var m={goed:['#166534','#dcfce7'],sterk:['#166534','#dcfce7'],gemiddeld:['#92400e','#fef3c7'],aandacht:['#92400e','#fef3c7'],zwak:['#991b1b','#fee2e2']};return m[s]||['#334155','#e2e8f0'];}
 function aiBadge(s){if(!s)return '';var st=aiStatusStyle(s);return '<span style="font-size:11px;font-weight:700;color:'+st[0]+';background:'+st[1]+';padding:3px 10px;border-radius:20px;text-transform:capitalize;white-space:nowrap">'+esc(s)+'</span>';}
 function aiList(title,arr){return (arr&&arr.length)?'<div style="margin-top:12px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.4px">'+esc(title)+'</div><ul style="margin:6px 0 0;padding-left:18px;font-size:13.5px;line-height:1.55">'+arr.map(function(x){return '<li style="margin-bottom:4px">'+esc(x)+'</li>';}).join('')+'</ul>':'';}
-function aiCard(title,status,body,foot){return '<div class="card" style="margin-bottom:18px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(99,102,241,.06),transparent)"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px;flex-wrap:wrap"><span style="font-size:15px;font-weight:700">'+esc(title)+'</span><span style="font-size:11px;font-weight:600;color:var(--accent-2);border:1px solid var(--accent-2);border-radius:10px;padding:1px 7px">Claude</span>'+aiBadge(status)+'</div>'+body+(foot?'<div style="font-size:11.5px;color:var(--faint);margin-top:12px">'+foot+'</div>':'')+'</div>';}
+function aiCard(title,status,body,foot){return '<div class="card" style="margin-bottom:18px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(99,102,241,.06),transparent)"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px;flex-wrap:wrap"><span style="font-size:15px;font-weight:700">'+esc(title)+'</span><span style="font-size:11px;font-weight:600;color:var(--accent-2);border:1px solid var(--accent-2);border-radius:10px;padding:1px 7px">AI</span>'+aiBadge(status)+'</div>'+body+(foot?'<div style="font-size:11.5px;color:var(--faint);margin-top:12px">'+foot+'</div>':'')+'</div>';}
 function aiIsAdType(t){t=String(t||'').toUpperCase();return t==='AD'||t==='ADS'||t.indexOf('ADVERT')>=0||t.indexOf('PROMOT')>=0;}
 function rptOrganicFigures(){
   var d=window.__rptData||{}, ins=d.insights||{}, pm=d.insights_prev||{};
@@ -4437,7 +4437,7 @@ async function runDoelgroepAnalyse(btn){
   var box=document.getElementById('aiDoelgroepResult'); if(!box)return;
   if(!rptAiReady()){box.innerHTML='<div style="color:var(--muted);font-size:14px">De rapportage is nog aan het laden. Probeer het zo opnieuw.</div>';return;}
   var d0=window.__rptData, dm=d0.demographics||{};
-  box.innerHTML='<div style="color:var(--muted);font-size:14px">Claude analyseert de doelgroep...</div>';
+  box.innerHTML='<div style="color:var(--muted);font-size:14px">Er wordt een analyse van de doelgroep gemaakt...</div>';
   var orig=btn?btn.textContent:''; if(btn){btn.disabled=true;btn.textContent='Bezig...';}
   try{
     var fig={age:dm.age||[],gender:dm.gender||[],city:dm.city||[],country:dm.country||[],active_by_day:d0.activeTimesByDay||{},views_split:d0.views_split||null,followers:d0.account?d0.account.followers:null,follower_net:(d0.insights||{}).follower_net};
@@ -4448,7 +4448,7 @@ async function runDoelgroepAnalyse(btn){
       var a=d.analysis;
       var mom=(d.momenten&&d.momenten.length)?'<div style="font-size:13px;margin-top:10px"><span style="color:var(--muted)">Beste momenten om te posten:</span> <strong>'+d.momenten.map(function(m){return esc(m.dag)+' '+String(m.van).padStart(2,'0')+':00 tot '+String(m.tot).padStart(2,'0')+':00';}).join(', ')+'</strong></div>':'';
       var gw=d.gewenst?'':'<div style="font-size:12.5px;color:#92400e;background:#fef3c7;border-radius:8px;padding:7px 10px;margin-top:10px">Er is nog geen gewenste doelgroep ingevuld bij deze klant. Vul die in op het tabblad Gegevens voor een vergelijking.</div>';
-      box.innerHTML='<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:12px"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><span style="font-weight:700">Doelgroep-analyse</span><span style="font-size:11px;font-weight:600;color:var(--accent-2);border:1px solid var(--accent-2);border-radius:10px;padding:1px 7px">Claude</span></div>'+
+      box.innerHTML='<div style="border-top:1px solid var(--line);margin-top:4px;padding-top:12px"><div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><span style="font-weight:700">Doelgroep-analyse</span><span style="font-size:11px;font-weight:600;color:var(--accent-2);border:1px solid var(--accent-2);border-radius:10px;padding:1px 7px">AI</span></div>'+
         (a.samenvatting?'<div style="font-size:14px;line-height:1.55">'+esc(a.samenvatting)+'</div>':'')+mom+gw+
         aiList('Wie volgt het account',a.wie)+aiList('Vergelijking met de gewenste doelgroep',a.vergelijking)+aiList('Aandachtspunten voor de contentstrategie',a.acties)+
         '<div style="font-size:11.5px;color:var(--faint);margin-top:12px">Gebaseerd op de doelgroepcijfers in deze rapportage. Tijden zijn Nederlandse tijd.'+(clientRO()?'':' Controleer altijd zelf voor je dit met de klant deelt.')+'</div></div>';
@@ -4465,7 +4465,7 @@ async function runAiAnalysis(){
   if(!rptAiReady()){box.innerHTML='<div class="card" style="margin-bottom:18px;color:var(--muted);font-size:14px">De rapportage is nog aan het laden. Probeer het zo opnieuw.</div>';return;}
   var tab=rptActiveTab(), d0=window.__rptData;
   var orig=btn.textContent; btn.disabled=true; btn.textContent='Bezig...';
-  box.innerHTML='<div class="card" style="margin-bottom:18px;color:var(--muted);font-size:14px">Claude analyseert de '+(tab==='camp'?'campagnecijfers':'organische cijfers')+'...</div>';
+  box.innerHTML='<div class="card" style="margin-bottom:18px;color:var(--muted);font-size:14px">Er wordt een analyse van de '+(tab==='camp'?'campagnecijfers':'organische cijfers')+' gemaakt...</div>';
   var foot='Gebaseerd op exact de cijfers in deze rapportage ('+esc(rptPeriodLabel())+').'+(clientRO()?'':' Controleer altijd zelf voor je dit met de klant deelt.');
   try{
     if(tab==='camp'){
