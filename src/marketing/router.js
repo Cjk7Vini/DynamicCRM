@@ -1709,12 +1709,8 @@ async function tokenPermissions(token) {
   if (_permCache.size > 500) _permCache.clear();
   return out;
 }
-router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req, res) => {
-  try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten' });
-    const wsId = req.session.mkt.workspaceId;
-    const okClient = await clientInWorkspace(req.params.clientId, wsId);
-    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+// Controle vooraf per geplande automatische post (gedeeld door het bord en de assistent).
+async function postReadiness(wsId, okClient) {
     const hasCarousel = await postCarouselAvailable();
     const hasType = await postTypeAvailable();
     const hasBoth = await publishBothAvailable();
@@ -1732,7 +1728,7 @@ router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req,
       [wsId, okClient]
     )).rows);
     const out = {};
-    if (!rows.length) return res.json({ success: true, posts: out });
+    if (!rows.length) return out;
 
     const creds = await resolveClientMeta(wsId, okClient);
     // Vervaldatum van het token dat echt gebruikt wordt (klant-token gaat voor werkplek-token).
@@ -1813,7 +1809,15 @@ router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req,
       if ((p.publish_attempts || 0) >= 5) issues.push('De planner is gestopt na 5 mislukte pogingen' + (p.publish_error ? (' (' + String(p.publish_error).slice(0, 160) + ')') : '') + '. Open de post en sla op om opnieuw te proberen.');
       out[p.id] = { status: issues.length ? 'niet_klaar' : (unknown.length ? 'onbekend' : 'klaar'), issues, unknown, scheduled_at: p.scheduled_at };
     }
-    res.json({ success: true, posts: out });
+    return out;
+}
+router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req, res) => {
+  try {
+    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    res.json({ success: true, posts: await postReadiness(wsId, okClient) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -6635,6 +6639,106 @@ function campaignSignals(input, norms = CAMP_NORMS) {
   if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De campagnes lopen binnen de normen.', actie: 'Geen actie nodig.' });
   return out.slice(0, 15);
 }
+// De AI schrijft de samenvatting en de uitleg en het advies bij de gevonden punten, in gewone
+// taal (campagnes en organisch). Alleen bestaande id's worden overgenomen; lukt het niet, dan
+// blijven de standaardteksten staan. Uit: MKT_CAMP_ASSIST_AI=0.
+async function assistExplain(onderwerp, period, punten) {
+  if (!(campAssistAiOn() && aiConfigured() && punten.length && !(punten.length === 1 && punten[0].niveau === 'info'))) return { samenvatting: '', ai: false };
+  try {
+    const system = [
+      'Je bent een ervaren Nederlandse marketingspecialist die ' + onderwerp + ' nakijkt.',
+      'Je krijgt een lijst punten die al zijn gevonden met vaste controles, met de cijfers erbij. Verzin geen nieuwe punten en geen cijfers; gebruik alleen wat je krijgt.',
+      'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, geen Engelse vaktermen zonder uitleg.',
+      'Geef terug als JSON, zonder tekst eromheen: {"samenvatting": "2 of 3 zinnen: hoe gaat het en wat is het belangrijkste om te doen", "punten": [{"id": "het id van het punt", "uitleg": "wat er aan de hand is, met de cijfers", "actie": "wat je concreet doet"}]}.',
+      'Neem elk punt over met precies hetzelfde id. Gebruik nooit em-dashes. Noem nooit welke AI of tool je bent.',
+    ].join('\n');
+    const userText = 'Periode: de afgelopen 7 volle dagen (' + period.since + ' t/m ' + period.until + '), vergeleken met de 7 dagen daarvoor.\n\nPunten:\n'
+      + JSON.stringify(punten.map((p) => ({ id: p.id, niveau: p.niveau, titel: p.titel, campagne: p.campagne || null, advertentie: p.advertentie || null, posts: p.posts || null, uitleg: p.uitleg, actie: p.actie, cijfers: p.cijfers || null })));
+    const j = extractJson(await callClaude(system, userText, 3000));
+    const byId = {};
+    (Array.isArray(j.punten) ? j.punten : []).forEach((x) => { if (x && x.id) byId[String(x.id)] = x; });
+    punten.forEach((p) => {
+      const x = byId[p.id];
+      if (x && String(x.uitleg || '').trim()) p.uitleg = aiCleanText(x.uitleg, 600);
+      if (x && String(x.actie || '').trim()) p.actie = aiCleanText(x.actie, 400);
+    });
+    return { samenvatting: aiCleanText(j.samenvatting || '', 600), ai: true };
+  } catch (_) { return { samenvatting: '', ai: false }; }
+}
+// Roept een bestaande route intern aan (zelfde sessie), en geeft { status, body } terug.
+function runInternal(handler, req, query) {
+  return new Promise((resolve) => {
+    const fakeReq = { params: req.params, query: query || {}, session: req.session, headers: {} };
+    const fakeRes = {
+      statusCode: 200,
+      status(c) { this.statusCode = c; return this; },
+      set() { return this; },
+      json(o) { resolve({ status: this.statusCode, body: o }); return this; },
+      send(b) { resolve({ status: this.statusCode, body: b }); return this; },
+    };
+    Promise.resolve(handler(fakeReq, fakeRes)).catch((e) => resolve({ status: 500, body: { error: e && e.message ? e.message : 'fout' } }));
+  });
+}
+// Organische controles. Pure functie (getest met stubs).
+// input: { now, plan: { notReady:[{titel,wanneer,redenen}], failed:[{titel,wanneer,fout}], upcoming:n, pending:[{titel,wanneer}], changes:[{titel}] },
+//          ig: null | { configured, error, insights, prev, engagement:{avg,count}|null, split:{follower,non_follower}|null, posts:n, types:[{type,count,interactions}], best:{caption,permalink,media_type,engagement}|null, followerDelta } }
+// norms: { engagement_rate:{goed,zwak,enabled}, niet_volgers:{goed,zwak,enabled}, trend:{goed,zwak} }
+const IG_TYPE_NL = { REELS: 'Reels', VIDEO: 'Video', IMAGE: 'Foto', CAROUSEL_ALBUM: 'Carrousel' };
+function organicSignals(input, norms) {
+  const out = []; const add = (o) => out.push(o);
+  const pl = input.plan || {};
+  const lst = (arr) => (arr || []).slice(0, 5);
+  if ((pl.notReady || []).length) add({ id: 'niet_klaar', niveau: 'hoog', titel: pl.notReady.length === 1 ? 'Een ingeplande post gaat niet lukken' : pl.notReady.length + ' ingeplande posts gaan niet lukken', uitleg: 'Deze posts staan op automatisch publiceren, maar de controle vooraf vindt een probleem.', actie: 'Open de post en los op wat erbij staat (bijv. beeld kiezen of opnieuw koppelen).', posts: lst(pl.notReady) });
+  if ((pl.failed || []).length) add({ id: 'mislukt', niveau: 'hoog', titel: pl.failed.length === 1 ? 'Een automatische post is niet geplaatst' : pl.failed.length + ' automatische posts zijn niet geplaatst', uitleg: 'Het tijdstip is voorbij, maar de post staat niet online.', actie: 'Open de post, lees de foutmelding en plaats hem opnieuw (of plan een nieuwe tijd).', posts: lst(pl.failed) });
+  if (pl.upcoming === 0) add({ id: 'leeg', niveau: 'aandacht', titel: 'Niets ingepland voor de komende 7 dagen', uitleg: 'Er staat voor de komende week geen enkele post met een datum.', actie: 'Plan minimaal 2 posts voor de komende week, bijvoorbeeld een Reel en een carrousel.' });
+  if ((pl.pending || []).length) add({ id: 'goedkeuring', niveau: 'aandacht', titel: pl.pending.length === 1 ? 'Een post wacht op goedkeuring van de klant' : pl.pending.length + ' posts wachten op goedkeuring van de klant', uitleg: 'De datum komt dichtbij (binnen 3 dagen) en de klant heeft nog niet goedgekeurd.', actie: 'Herinner de klant eraan, of bespreek of de post zonder goedkeuring mag.', posts: lst(pl.pending) });
+  if ((pl.changes || []).length) add({ id: 'wijzigingen', niveau: 'aandacht', titel: pl.changes.length === 1 ? 'De klant vroeg om een wijziging' : 'De klant vroeg om wijzigingen bij ' + pl.changes.length + ' posts', uitleg: 'Deze posts zijn teruggestuurd met feedback.', actie: 'Pas de posts aan en stuur ze opnieuw ter goedkeuring.', posts: lst(pl.changes) });
+  const ig = input.ig;
+  if (!ig || ig.configured === false) {
+    add({ id: 'geen_ig', niveau: 'info', titel: 'Geen Instagram-cijfers', uitleg: 'Er is geen Instagram-koppeling voor deze klant, dus alleen de planning is gecontroleerd.', actie: 'Koppel Instagram bij Koppelingen om ook de resultaten te laten controleren.' });
+  } else if (!ig.insights) {
+    add({ id: 'ig_fout', niveau: 'aandacht', titel: 'De Instagram-cijfers konden niet worden opgehaald', uitleg: 'Instagram gaf geen cijfers terug' + (ig.error ? ' (' + String(ig.error).slice(0, 160) + ')' : '') + '. Vaak is de koppeling verlopen.', actie: 'Controleer de koppeling bij Koppelingen en koppel zo nodig opnieuw.' });
+  } else {
+    const I = ig.insights || {}; const P = ig.prev || {};
+    const tr = (norms && norms.trend) || { goed: 10, zwak: -10 };
+    const trend = (key, naam, min) => {
+      const c = Number(I[key]); const p = Number(P[key]);
+      if (!Number.isFinite(c) || !Number.isFinite(p) || p < min) return;
+      const pct = Math.round((c - p) / p * 100);
+      const cijfers = { deze_week: c, week_ervoor: p, verschil: (pct > 0 ? '+' : '') + pct + '%' };
+      if (pct <= tr.zwak) add({ id: 'trend_' + key, niveau: 'aandacht', titel: naam + ' gedaald', uitleg: naam + ' liggen deze week flink lager dan de week ervoor.', actie: 'Kijk welke posts de week ervoor goed liepen en maak meer van dat soort content.', cijfers });
+      else if (pct >= tr.goed) add({ id: 'trend_' + key, niveau: 'goed', titel: naam + ' gestegen', uitleg: naam + ' liggen deze week hoger dan de week ervoor.', actie: 'Ga zo door; kijk welke post de groei gaf en maak daar een vervolg op.', cijfers });
+    };
+    trend('views', 'Weergaven', 100);
+    trend('total_interactions', 'Interacties', 20);
+    trend('profile_views', 'Profielbezoeken', 20);
+    if (ig.posts === 0) add({ id: 'niets_geplaatst', niveau: 'aandacht', titel: 'Deze week niets geplaatst op Instagram', uitleg: 'In de afgelopen 7 dagen is er geen nieuwe post op het feed geplaatst.', actie: 'Plaats deze week minimaal 2 posts; zichtbaarheid zakt snel weg zonder nieuwe content.' });
+    const er = norms && norms.engagement_rate;
+    if (er && er.enabled !== false && ig.engagement && ig.engagement.count >= 2) {
+      const v = ig.engagement.avg;
+      const cijfers = { engagement: String(v).replace('.', ',') + '%', posts: ig.engagement.count };
+      if (v < er.zwak) add({ id: 'engagement', niveau: 'aandacht', titel: 'Weinig reacties op de posts', uitleg: 'Van de mensen die de posts zien, reageert, liket, bewaart of deelt maar een klein deel (norm: minimaal ' + er.zwak + '%).', actie: 'Stel een vraag in de tekst, gebruik een duidelijke eerste zin en probeer meer Reels.', cijfers });
+      else if (v >= er.goed) add({ id: 'engagement', niveau: 'goed', titel: 'Veel reacties op de posts', uitleg: 'De posts zetten mensen goed aan tot reageren, liken, bewaren of delen.', actie: 'Houd deze stijl vast.', cijfers });
+    }
+    const nv = norms && norms.niet_volgers;
+    if (nv && nv.enabled !== false && ig.split && (ig.split.follower + ig.split.non_follower) >= 100) {
+      const pct = Math.round(ig.split.non_follower / (ig.split.follower + ig.split.non_follower) * 100);
+      if (pct < nv.zwak) add({ id: 'niet_volgers', niveau: 'aandacht', titel: 'Je bereikt vooral bestaande volgers', uitleg: 'Maar ' + pct + '% van de weergaven komt van mensen die het account nog niet volgen.', actie: 'Maak Reels met een sterke eerste seconde en gebruik onderwerpen waar nieuwe mensen naar zoeken.', cijfers: { niet_volgers: pct + '%' } });
+      else if (pct >= nv.goed) add({ id: 'niet_volgers', niveau: 'goed', titel: 'Je bereikt veel nieuwe mensen', uitleg: pct + '% van de weergaven komt van mensen die het account nog niet volgen.', actie: 'Goed voor groei; zorg dat het profiel en de bio-link duidelijk zijn, zodat ze volgen of contact opnemen.', cijfers: { niet_volgers: pct + '%' } });
+    }
+    if (Number(ig.followerDelta) < 0) add({ id: 'volgers', niveau: 'aandacht', titel: 'Volgers verloren', uitleg: 'Het account heeft deze week netto volgers verloren.', actie: 'Kijk of er een post was die mensen heeft afgeschrikt, en plaats weer waardevolle content.', cijfers: { volgers_deze_week: Number(ig.followerDelta) } });
+    const types = (ig.types || []).filter((t) => t.count >= 2);
+    if (types.length >= 2) {
+      const bestT = types.slice().sort((a, b) => (b.interactions / b.count) - (a.interactions / a.count))[0];
+      add({ id: 'beste_type', niveau: 'goed', titel: (IG_TYPE_NL[bestT.type] || bestT.type) + ' werkt het best', uitleg: 'Van de soorten posts kreeg dit type de meeste interacties per post.', actie: 'Plan de komende week meer ' + (IG_TYPE_NL[bestT.type] || bestT.type).toLowerCase() + '.', cijfers: { interacties_per_post: Math.round(bestT.interactions / bestT.count), posts: bestT.count } });
+    }
+    if (ig.best && ig.best.engagement != null) add({ id: 'beste_post', niveau: 'goed', titel: 'Deze post deed het best', uitleg: 'De post met de meeste reacties ten opzichte van het bereik' + (ig.best.caption ? ': "' + String(ig.best.caption).slice(0, 80) + '"' : '') + '.', actie: 'Maak een vervolg of een variant op deze post.', link: /^https:\/\//i.test(String(ig.best.permalink || '')) ? String(ig.best.permalink) : null, cijfers: { engagement: String(ig.best.engagement).replace('.', ',') + '%', soort: IG_TYPE_NL[ig.best.media_type] || ig.best.media_type || '' } });
+  }
+  const order = { hoog: 0, aandacht: 1, goed: 2, info: 3 };
+  out.sort((x, y) => order[x.niveau] - order[y.niveau]);
+  if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De planning en de resultaten zien er normaal uit.', actie: 'Geen actie nodig.' });
+  return out.slice(0, 15);
+}
 // Telt de cijfers van een insights-regel op naar het formaat van campaignSignals.
 function campAssistRow(r) {
   let landing = 0;
@@ -6703,33 +6807,68 @@ router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (
       input.ads = (adsList.data || []).map((a) => ({ id: String(a.id), name: a.name || '', campaign_id: String(a.campaign_id), status: a.effective_status || '', cur: adM[String(a.id)] || campAssistRow({}) }));
     }
     const punten = campaignSignals(input);
-    let samenvatting = '';
-    let ai = false;
-    // De AI schrijft de uitleg en het advies bij de gevonden punten, in gewone taal.
-    if (campAssistAiOn() && aiConfigured() && punten.length && !(punten.length === 1 && punten[0].niveau === 'info')) {
-      try {
-        const system = [
-          'Je bent een ervaren Nederlandse ads-specialist die de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool) nakijkt.',
-          'Je krijgt een lijst punten die al zijn gevonden met vaste controles, met de cijfers erbij. Verzin geen nieuwe punten en geen cijfers; gebruik alleen wat je krijgt.',
-          'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, geen Engelse vaktermen zonder uitleg.',
-          'Geef terug als JSON, zonder tekst eromheen: {"samenvatting": "2 of 3 zinnen: hoe gaat het en wat is het belangrijkste om te doen", "punten": [{"id": "het id van het punt", "uitleg": "wat er aan de hand is, met de cijfers", "actie": "wat je concreet doet"}]}.',
-          'Neem elk punt over met precies hetzelfde id. Gebruik nooit em-dashes. Noem nooit welke AI of tool je bent.',
-        ].join('\n');
-        const userText = 'Periode: de afgelopen 7 volle dagen (' + period.since + ' t/m ' + period.until + '), vergeleken met de 7 dagen daarvoor.\n\nPunten:\n'
-          + JSON.stringify(punten.map((p) => ({ id: p.id, niveau: p.niveau, titel: p.titel, campagne: p.campagne || null, advertentie: p.advertentie || null, uitleg: p.uitleg, actie: p.actie, cijfers: p.cijfers || null })));
-        const j = extractJson(await callClaude(system, userText, 3000));
-        const byId = {};
-        (Array.isArray(j.punten) ? j.punten : []).forEach((x) => { if (x && x.id) byId[String(x.id)] = x; });
-        punten.forEach((p) => {
-          const x = byId[p.id];
-          if (x && String(x.uitleg || '').trim()) p.uitleg = aiCleanText(x.uitleg, 600);
-          if (x && String(x.actie || '').trim()) p.actie = aiCleanText(x.actie, 400);
-        });
-        samenvatting = aiCleanText(j.samenvatting || '', 600);
-        ai = true;
-      } catch (_) { /* zonder AI: de standaardteksten blijven staan */ }
+    const ex = await assistExplain('de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Organische assistent: de planning (uit de eigen database, met de controle vooraf van het bord)
+// en de Instagram-resultaten van de afgelopen 7 dagen (precies de cijfers van de rapportage).
+router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, async (req, res) => {
+  try {
+    if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const now = Date.now();
+    const fmt = (d) => { try { return d ? new Date(d).toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''; } catch (_) { return ''; } };
+    // --- Planning ---
+    const rows = await withReadConnection(async (c) => (await c.query(
+      `SELECT id, title, status, scheduled_at, auto_publish, published_at, publish_error, publish_attempts, approval
+         FROM marketing.content_posts WHERE workspace_id=$1 AND client_id=$2
+          AND (scheduled_at IS NULL OR scheduled_at > now() - interval '14 days')`, [wsId, okClient]
+    )).rows);
+    const plan = { notReady: [], failed: [], upcoming: 0, pending: [], changes: [] };
+    const ts = (r) => (r.scheduled_at ? new Date(r.scheduled_at).getTime() : null);
+    let ready = {};
+    try { ready = await postReadiness(wsId, okClient); } catch (_) { ready = {}; }
+    rows.forEach((r) => {
+      const t = ts(r); const done = !!r.published_at || r.status === 'published';
+      if (t != null && t >= now && t <= now + 7 * 86400000 && !done) plan.upcoming += 1;
+      if (r.auto_publish && !done && t != null && t >= now && ready[r.id] && ready[r.id].status === 'niet_klaar') plan.notReady.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at), redenen: (ready[r.id].issues || []).slice(0, 3) });
+      if (r.auto_publish && !done && t != null && t < now - 30 * 60000 && (r.publish_error || Number(r.publish_attempts) > 0)) plan.failed.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at), fout: r.publish_error ? String(r.publish_error).slice(0, 200) : null });
+      if (r.approval === 'pending' && !done && t != null && t <= now + 3 * 86400000) plan.pending.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at) });
+      if (r.approval === 'changes' && !done) plan.changes.push({ titel: r.title || '(zonder titel)' });
+    });
+    // --- Instagram (zelfde cijfers als de rapportage) ---
+    const today = agToday();
+    const period = { since: agAddDays(today, -7), until: agAddDays(today, -1) };
+    let ig = null;
+    const mi = await runInternal(metaInsightsHandler, req, { since: period.since, until: period.until });
+    const d = mi.body || {};
+    if (mi.status === 200 && d.success) {
+      if (d.configured === false) ig = { configured: false };
+      else {
+        const errs = d.errors && typeof d.errors === 'object' ? Object.values(d.errors).filter(Boolean) : [];
+        ig = {
+          configured: true,
+          error: errs.length ? aiNeutral(String(errs[0])) : null,
+          insights: d.insights || null,
+          prev: d.insights_prev || {},
+          engagement: d.engagement_summary || null,
+          split: d.views_split || null,
+          posts: Array.isArray(d.contentTypes) ? d.contentTypes.reduce((s2, x) => s2 + (Number(x.count) || 0), 0) : null,
+          types: Array.isArray(d.contentTypes) ? d.contentTypes : [],
+          best: Array.isArray(d.topPosts) && d.topPosts.length ? d.topPosts[0] : null,
+          followerDelta: d.insights && d.insights.follower_delta != null ? d.insights.follower_delta : null,
+        };
+      }
+    } else {
+      ig = { configured: true, insights: null, error: (d && d.error) ? aiNeutral(String(d.error)) : 'onbekende fout' };
     }
-    res.json({ success: true, periode: period, samenvatting, ai, punten });
+    const norms = (await loadOrganicKpis(wsId)).kpis;
+    const punten = organicSignals({ now, plan, ig }, norms);
+    const ex = await assistExplain('de organische Instagram-content en de contentplanning van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -7430,7 +7569,9 @@ router.get('/api/mkt/overview/own-account', requireMkt, async (req, res) => {
 // Defensief: elk onderdeel apart afgeschermd. Faalt een deel, dan blijft
 // de rest werken en toont dat onderdeel gewoon geen data.
 // =======================================================================
-router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, async (req, res) => {
+// De rapportage (Instagram en advertenties) als benoemde functie, zodat de assistent precies
+// dezelfde cijfers kan gebruiken (zie runInternal).
+async function metaInsightsHandler(req, res) {
   try {
     // Klant-account mag de eigen rapportage alleen-lezen inzien; andere klanten geblokkeerd.
     if (!mktClientAllowed(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
@@ -8150,7 +8291,8 @@ router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, async (req, r
 
     res.json({ success: true, ...out });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
+}
+router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, metaInsightsHandler);
 
 // Detailstatistieken van één Instagram-post (op aanvraag, als je een post opent).
 // Vereist instagram_manage_insights; ontbreekt die, dan geven we permissionMissing
