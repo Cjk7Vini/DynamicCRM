@@ -134,7 +134,14 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 - Uitzetten: `MKT_CLIENT_FULL=0`, dan weer de oude, beperkte weergave (Content planning, To do, Campagnes).
 - Stap 2 (organische content aanpassen, `mktMayEditContent` / `canEditContent()`): posts van de eigen klant maken, bewerken, verslepen en verwijderen, de volgorde opslaan en bestanden van de eigen klant verwijderen. Blijft bij het team: automatisch publiceren en het publiceerkanaal (de server negeert die velden van een klant), "ter goedkeuring" zetten, Nu publiceren, de controle vooraf, "Schrijf met AI", kolommen beheren en labels aanmaken of verwijderen. De tijd van een post die automatisch geplaatst gaat worden verzet een klant niet (403; vergelijking op hele minuten; in het venster staat de datum vast met uitleg). Elke bewerking filtert in de query op `client_id` van de klant.
 - Stap 3 (To do = de agenda vast op de eigen klant): zie Agenda.
-- De Ad Machine pakken we later aan.
+- De Ad Machine pakken we later aan (alleen de concurrentie-analyse is vernieuwd, zie hieronder).
+
+## Ad Machine: concurrentie-analyse
+- Drie stappen in de workspace (`admOpenConcurrentie`): 1. wie (concurrent, of vak plus plaats), 2. knop naar de gratis openbare Meta Ad Library (`admOpenAdLibrary`, opent facebook.com/ads/library met de zoekterm en land NL, zonder API of account), 3. plakken wat je zag (mag leeg). Daarna "Maak de analyse".
+- Claude zoekt daarbij zelf op internet (server-tool `web_search_20260318`, max 5 zoekopdrachten, `callClaudeWeb`): websites, aanbod, prijzen en reviews. De advertenties zelf komen alleen uit wat geplakt is; Claude verzint nooit advertenties. Bronnen staan onder de analyse (alleen http(s)-links). `pause_turn` wordt hervat (max 5 keer, met de container), alleen de tekst na de laatste zoekactie gaat terug.
+- Geen land in `user_location` (kan een fout geven als de zoekdienst het land niet kent); "Nederland" staat in de opdracht.
+- De oude automatische zoekfunctie via de Ad Library API (`/ad-library`, vraagt identiteitsverificatie bij Meta) staat niet meer in het scherm. Geen externe diensten die de Ad Library scrapen (mag niet volgens de Meta-voorwaarden).
+- Uitzetten: `MKT_ADM_WEBSEARCH=0` (dan alleen een analyse van wat geplakt is, zoals voorheen).
 
 ## Platform-admins
 - Een dashboard-admin die in de workspace inlogt met het admin-wachtwoord is platform-admin. De login wordt vastgelegd op `public.users` en niet op het marketing-account.
