@@ -3753,7 +3753,7 @@ function admRenderList(){
   // Vaste kaart: de Campagne-assistent (controleert de campagnes van deze klant).
   var assist='<div class="card" style="cursor:pointer;margin:0;border:1px solid var(--accent)" onclick="caOpen()">'
     +'<div style="font-size:15px;font-weight:700;margin-bottom:4px">Campagne-assistent</div>'
-    +'<div style="font-size:13px;color:var(--muted);line-height:1.5">Controleert de campagnes van deze klant en zegt in gewone taal wat er opvalt en wat je kunt doen.</div></div>';
+    +'<div style="font-size:13px;color:var(--muted);line-height:1.5">Controleert de campagnes en de organische posts van deze klant en zegt in gewone taal wat er opvalt en wat je kunt doen.</div></div>';
   var cards=assist+(ADM_CONFIG||[]).map(function(s){
     return '<div class="card" style="cursor:pointer;margin:0" onclick="admOpen(\''+escJs(s.key)+'\')">'
       +'<div style="font-size:15px;font-weight:700;margin-bottom:4px">'+esc(s.title)+'</div>'
@@ -3878,56 +3878,90 @@ async function admRun(key,fase){
 // ---- Ad Machine: Campagne-assistent ----
 // Controleert de gekoppelde campagnes van de klant (laatste 7 dagen tegen de week ervoor).
 // De punten komen uit vaste controles op de server; de uitleg is in gewone taal.
-var CA_PUNTEN=[];
+var CA_PUNTEN=[], CA_TAB='campagnes', CA_DAGEN=28; // periode: 7, 14, 21 of 28 dagen
 var CA_NIVEAU={hoog:{txt:'Direct doen',kl:'#dc2626',bg:'rgba(220,38,38,.12)'},aandacht:{txt:'Let op',kl:'#d97706',bg:'rgba(217,119,6,.12)'},goed:{txt:'Gaat goed',kl:'#16a34a',bg:'rgba(22,163,74,.12)'},info:{txt:'Info',kl:'#64748b',bg:'rgba(100,116,139,.12)'}};
-function caOpen(){
+var CA_TABS={
+  campagnes:{titel:'Campagnes',knop:'Controleer de campagnes',bezig:'De campagnes worden bekeken...',url:'campaign-assistant',
+    uitleg:function(n){return 'Bekijkt de campagnes en advertenties van '+n+' over de gekozen periode, vergelijkt ze met de even lange periode ervoor en zegt wat er opvalt en wat je kunt doen.';}},
+  organisch:{titel:'Organisch',knop:'Controleer de organische posts',bezig:'De planning en de Instagram-cijfers worden bekeken...',url:'organic-assistant',
+    uitleg:function(n){return 'Controleert de contentplanning van '+n+' (gaan de ingeplande posts lukken, staat er genoeg klaar, wacht er iets op de klant) en de Instagram-resultaten van de gekozen periode.';}}
+};
+function caOpen(tab){
   var body=document.getElementById('admBody'); if(!body)return;
-  CA_PUNTEN=[];
+  CA_TAB=(tab&&CA_TABS[tab])?tab:'campagnes'; CA_PUNTEN=[];
+  var t=CA_TABS[CA_TAB], naam=esc((CURRENT_CLIENT&&CURRENT_CLIENT.name)||'deze klant');
+  var tabBtn=function(k){var on=(k===CA_TAB);return '<button type="button" onclick="caOpen(\''+k+'\')" style="flex:1;padding:10px 14px;font-size:14.5px;font-weight:700;border:none;cursor:pointer;border-radius:9px;'+(on?'background:var(--accent);color:#fff':'background:transparent;color:var(--muted)')+'">'+CA_TABS[k].titel+'</button>';};
   body.innerHTML='<div style="margin-bottom:12px"><a href="#" onclick="admRenderList();return false;" style="font-size:13px;color:var(--muted)">&larr; Terug naar de Ad Machine</a></div>'
     +'<div class="card" style="max-width:720px">'
-    +'<div style="font-size:18px;font-weight:800;margin-bottom:4px">Campagne-assistent</div>'
-    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:16px">Bekijkt de campagnes van '+esc((CURRENT_CLIENT&&CURRENT_CLIENT.name)||'deze klant')+' over de afgelopen 7 dagen, vergelijkt ze met de week ervoor en zegt wat er opvalt en wat je kunt doen.</div>'
+    +'<div style="font-size:18px;font-weight:800;margin-bottom:10px">Campagne-assistent</div>'
+    +'<div style="display:flex;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:14px">'+tabBtn('campagnes')+tabBtn('organisch')+'</div>'
+    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:12px">'+t.uitleg(naam)+'</div>'
+    +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px"><span style="font-size:13px;font-weight:600">Periode:</span>'
+    +[7,14,21,28].map(function(n){var on=(n===CA_DAGEN);return '<button type="button" onclick="caSetDagen('+n+')" style="padding:7px 13px;font-size:13px;font-weight:700;border-radius:20px;cursor:pointer;border:1px solid '+(on?'var(--accent)':'var(--line)')+';background:'+(on?'var(--accent)':'transparent')+';color:'+(on?'#fff':'inherit')+'">'+n+' dagen</button>';}).join('')
+    +'</div>'
     +'<div id="caMsg" style="font-size:13px;color:#dc2626;margin:0 0 10px"></div>'
-    +'<button class="btn btn-primary" id="caBtn" onclick="caRun()" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">Controleer de campagnes</button>'
+    +'<button class="btn btn-primary" id="caBtn" onclick="caRun()" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">'+t.knop+'</button>'
     +'</div>'
     +'<div id="caOut" style="margin-top:16px;max-width:720px"></div>';
 }
+function caSetDagen(n){ if([7,14,21,28].indexOf(n)<0)return; CA_DAGEN=n; caOpen(CA_TAB); }
+// Overzicht per campagne en advertentie (campagnes-tabblad).
+function caOverzicht(rows,dagen){
+  if(!Array.isArray(rows)||!rows.length)return '';
+  var e=function(v){return v==null?'-':('&euro; '+Number(v).toFixed(2).replace('.',','));};
+  var n=function(v){return v==null?'-':Number(v).toLocaleString('nl-NL');};
+  var pct=function(v){return v==null?'-':(String(v).replace('.',',')+'%');};
+  var st=function(s){var on=(s==='ACTIVE');return '<span style="font-size:10px;font-weight:700;padding:1px 7px;border-radius:20px;'+(on?'color:#166534;background:#dcfce7':'color:#92400e;background:#fef3c7')+'">'+(on?'Aan':(s==='PAUSED'||s==='ADSET_PAUSED'||s==='CAMPAIGN_PAUSED'?'Pauze':esc(String(s||'?').toLowerCase())))+'</span>';};
+  var th='<tr style="color:var(--muted);text-align:right;font-size:11.5px"><th style="text-align:left;padding:6px">Campagne / advertentie</th><th style="padding:6px">Besteed</th><th style="padding:6px">Vertoningen</th><th style="padding:6px">Klikken</th><th style="padding:6px">CTR</th><th style="padding:6px">Per klik</th><th style="padding:6px">Leads</th><th style="padding:6px">Per lead</th></tr>';
+  var row=function(x,sub){var td='style="padding:6px;text-align:right;white-space:nowrap'+(sub?';color:var(--muted)':'')+'"';
+    return '<tr style="border-top:1px solid var(--line);font-size:12.5px'+(sub?'':';font-weight:700')+'"><td style="padding:6px;'+(sub?'padding-left:18px;':'')+'">'+(sub?'&#8627; ':'')+esc(x.naam||'')+' '+st(x.status)+'</td><td '+td+'>'+e(x.besteed)+'</td><td '+td+'>'+n(x.vertoningen)+'</td><td '+td+'>'+n(x.klikken)+'</td><td '+td+'>'+pct(x.ctr)+'</td><td '+td+'>'+e(x.cpc)+'</td><td '+td+'>'+n(x.leads)+'</td><td '+td+'>'+e(x.cpl)+'</td></tr>';};
+  var body=rows.map(function(c){return row(c,false)+(c.advertenties||[]).map(function(a){return row(a,true);}).join('');}).join('');
+  return '<div class="card" style="margin-top:6px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Overzicht per campagne en advertentie <span style="font-weight:400;font-size:12.5px;color:var(--muted)">(afgelopen '+dagen+' dagen, ook gepauzeerde advertenties)</span></div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:640px">'+th+body+'</table></div></div>';
+}
 async function caRun(){
   if(!CURRENT_CLIENT)return;
+  var tab=CA_TAB, t=CA_TABS[tab];
   var btn=document.getElementById('caBtn'), out=document.getElementById('caOut'), msg=document.getElementById('caMsg');
   if(msg)msg.textContent='';
   if(btn){btn.disabled=true;btn.textContent='Bezig...';}
-  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>De campagnes worden bekeken... Dit duurt even.</div>';
+  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>'+t.bezig+' Dit duurt even.</div>';
   try{
-    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/campaign-assistant',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:'{}'});
+    var dagen=CA_DAGEN;
+    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/'+t.url,{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({dagen:dagen})});
     var d=await r.json().catch(function(){return {};});
+    if(CA_TAB!==tab)return; // intussen ander tabblad gekozen
     if(!r.ok||!d.success){ if(out)out.innerHTML=''; if(msg)msg.textContent=(d&&d.error)||'Er ging iets mis. Probeer het opnieuw.'; return; }
     CA_PUNTEN=Array.isArray(d.punten)?d.punten:[];
     var fmt=function(ymd){var p=String(ymd||'').split('-');return p.length===3?(Number(p[2])+'-'+Number(p[1])):esc(ymd||'');};
-    var head='<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Afgelopen 7 dagen'+(d.periode?(' ('+fmt(d.periode.since)+' t/m '+fmt(d.periode.until)+')'):'')+'</div>';
+    var head='<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Afgelopen '+((d.periode&&d.periode.dagen)||dagen)+' dagen'+(d.periode?(' ('+fmt(d.periode.since)+' t/m '+fmt(d.periode.until)+')'):'')+', vergeleken met de periode ervoor</div>';
     if(d.samenvatting)head+='<div class="card" style="margin-bottom:12px;font-size:14.5px;line-height:1.55"><div style="font-weight:700;margin-bottom:4px">In het kort</div>'+esc(d.samenvatting)+'</div>';
     var items=CA_PUNTEN.map(function(p,i){
       var n=CA_NIVEAU[p.niveau]||CA_NIVEAU.info;
       var waar=[p.campagne?('Campagne: '+esc(p.campagne)):'',p.advertentie?('Advertentie: '+esc(p.advertentie)):''].filter(Boolean).join(' &middot; ');
       var cijfers=p.cijfers?Object.keys(p.cijfers).map(function(k){return '<span style="font-size:11.5px;background:var(--panel-2);border:1px solid var(--line);border-radius:20px;padding:2px 9px">'+esc(k.replace(/_/g,' ').replace(/ 7d$/,' (7 dagen)'))+': <strong>'+esc(p.cijfers[k])+'</strong></span>';}).join(' '):'';
+      var posts=Array.isArray(p.posts)&&p.posts.length?('<div style="margin-top:8px">'+p.posts.map(function(x){
+        var extra=Array.isArray(x.redenen)&&x.redenen.length?('<div style="font-size:12px;color:var(--muted);margin-left:12px">'+x.redenen.map(esc).join('<br>')+'</div>'):(x.fout?('<div style="font-size:12px;color:var(--muted);margin-left:12px">'+esc(x.fout)+'</div>'):'');
+        return '<div style="font-size:13px;margin-bottom:4px">&bull; <strong>'+esc(x.titel||'')+'</strong>'+(x.wanneer?(' <span style="color:var(--muted)">('+esc(x.wanneer)+')</span>'):'')+extra+'</div>';}).join('')+'</div>'):'';
+      var link=(p.link&&/^https:\/\//i.test(String(p.link)))?('<div style="margin-top:6px"><a href="'+esc(p.link)+'" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent-2)">Bekijk op Instagram</a></div>'):'';
       var todo=(p.niveau==='hoog'||p.niveau==='aandacht')?('<button class="btn btn-ghost" id="caTodo'+i+'" onclick="caToTodo('+i+')" style="padding:6px 12px;font-size:12.5px;margin-top:10px">Zet in To do</button>'):'';
       return '<div class="card" style="margin-bottom:10px;border-left:5px solid '+n.kl+'">'
         +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px"><span style="font-size:11px;font-weight:800;color:'+n.kl+';background:'+n.bg+';border-radius:20px;padding:2px 10px;text-transform:uppercase;letter-spacing:.3px">'+n.txt+'</span><span style="font-size:15px;font-weight:700">'+esc(p.titel||'')+'</span></div>'
         +(waar?'<div style="font-size:12px;color:var(--muted);margin-bottom:6px">'+waar+'</div>':'')
         +'<div style="font-size:14px;line-height:1.55">'+esc(p.uitleg||'')+'</div>'
-        +(cijfers?'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'+cijfers+'</div>':'')
+        +posts+(cijfers?'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'+cijfers+'</div>':'')+link
         +(p.actie?'<div style="font-size:14px;line-height:1.55;margin-top:8px"><strong>Wat kun je doen:</strong> '+esc(p.actie)+'</div>':'')
         +todo+'</div>';
     }).join('');
-    if(out)out.innerHTML=head+items;
-  }catch(e){ if(out)out.innerHTML=''; if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.'; }
-  finally{ if(btn){btn.disabled=false;btn.textContent='Opnieuw controleren';} }
+    if(out)out.innerHTML=head+items+(tab==='campagnes'?caOverzicht(d.overzicht,(d.periode&&d.periode.dagen)||dagen):'');
+  }catch(e){ if(CA_TAB===tab){ if(out)out.innerHTML=''; if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.'; } }
+  finally{ if(CA_TAB===tab&&btn){btn.disabled=false;btn.textContent='Opnieuw controleren';} }
 }
 // Zet een punt als taak in de agenda van deze klant (vandaag, prioriteit hoog bij "Direct doen").
 async function caToTodo(i){
   var p=CA_PUNTEN[i]; if(!p||!CURRENT_CLIENT)return;
   var b=document.getElementById('caTodo'+i); if(b){b.disabled=true;b.textContent='Bezig...';}
-  var title=(p.titel||'Campagne')+(p.advertentie?(' ('+p.advertentie+')'):(p.campagne?(' ('+p.campagne+')'):''));
+  var first=(Array.isArray(p.posts)&&p.posts.length)?p.posts[0].titel:'';
+  var title=(p.titel||'Campagne')+(p.advertentie?(' ('+p.advertentie+')'):(p.campagne?(' ('+p.campagne+')'):(first?(': '+first+(p.posts.length>1?(' en '+(p.posts.length-1)+' meer'):'')):'')));
   try{
     var r=await fetch('/api/mkt/agenda/items',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({title:title.slice(0,480),client_id:CURRENT_CLIENT.id,planned_date:agToday(),priority:p.niveau==='hoog'?'hoog':'normaal',item_type:'taak'})});
     var d=await r.json().catch(function(){return {};});

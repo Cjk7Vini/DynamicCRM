@@ -1709,12 +1709,8 @@ async function tokenPermissions(token) {
   if (_permCache.size > 500) _permCache.clear();
   return out;
 }
-router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req, res) => {
-  try {
-    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten' });
-    const wsId = req.session.mkt.workspaceId;
-    const okClient = await clientInWorkspace(req.params.clientId, wsId);
-    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+// Controle vooraf per geplande automatische post (gedeeld door het bord en de assistent).
+async function postReadiness(wsId, okClient) {
     const hasCarousel = await postCarouselAvailable();
     const hasType = await postTypeAvailable();
     const hasBoth = await publishBothAvailable();
@@ -1732,7 +1728,7 @@ router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req,
       [wsId, okClient]
     )).rows);
     const out = {};
-    if (!rows.length) return res.json({ success: true, posts: out });
+    if (!rows.length) return out;
 
     const creds = await resolveClientMeta(wsId, okClient);
     // Vervaldatum van het token dat echt gebruikt wordt (klant-token gaat voor werkplek-token).
@@ -1813,7 +1809,15 @@ router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req,
       if ((p.publish_attempts || 0) >= 5) issues.push('De planner is gestopt na 5 mislukte pogingen' + (p.publish_error ? (' (' + String(p.publish_error).slice(0, 160) + ')') : '') + '. Open de post en sla op om opnieuw te proberen.');
       out[p.id] = { status: issues.length ? 'niet_klaar' : (unknown.length ? 'onbekend' : 'klaar'), issues, unknown, scheduled_at: p.scheduled_at };
     }
-    res.json({ success: true, posts: out });
+    return out;
+}
+router.get('/api/mkt/clients/:clientId/posts/readiness', requireMkt, async (req, res) => {
+  try {
+    if (!mktCanManage(req)) return res.status(403).json({ error: 'Geen rechten' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    res.json({ success: true, posts: await postReadiness(wsId, okClient) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -6539,13 +6543,20 @@ router.get('/api/mkt/clients/:clientId/ad-library', requireMkt, async (req, res)
 const CAMP_NORMS = { cpl: 20, cpm: 15, uctr: 2, cpc: 0.65, lpToLead: 3, freq: 3.5 };
 function campAssistAiOn() { return process.env.MKT_CAMP_ASSIST_AI !== '0'; }
 const eur = (v) => '€ ' + Number(v || 0).toFixed(2).replace('.', ',');
+// Periodekeuze van de assistent: hele weken (7, 14, 21 of 28 dagen), standaard 28.
+const ASSIST_DAYS = [7, 14, 21, 28];
+function assistDays(v) { const n = parseInt(v, 10); return ASSIST_DAYS.includes(n) ? n : 28; }
 // Pure controle: krijgt de opgehaalde cijfers en geeft de punten terug (getest met stubs).
-// input: { hasAdAccount, linked, tokenExpires (ISO|null), now (ms), campaigns:[{id,name,status,start_time,cur,prev}], ads:[{id,name,campaign_id,status,cur}] }
-// cur/prev: { spend, impressions, reach, linkClicks, uLinkClicks, landing, leads }
+// input: { dagen, hasAdAccount, linked, tokenExpires (ISO|null), now (ms), campaigns:[{id,name,status,start_time,cur,prev}], ads:[{id,name,campaign_id,status,cur}] }
+// cur/prev: { spend, impressions, reach, linkClicks, uLinkClicks, landing, leads } over de gekozen periode en de even lange periode ervoor.
+const AD_RUNNING = ['ACTIVE', 'PENDING_REVIEW', 'IN_PROCESS', 'PREAPPROVED'];
 function campaignSignals(input, norms = CAMP_NORMS) {
   const out = [];
   const add = (o) => out.push(o);
   const now = input.now || Date.now();
+  const dagen = input.dagen || 28;
+  const inP = 'de afgelopen ' + dagen + ' dagen';
+  const nl = (v, d) => Number(v).toFixed(d).replace('.', ',');
   if (input.tokenExpires) {
     const t = new Date(input.tokenExpires).getTime();
     if (!isNaN(t) && t < now) add({ id: 'token', niveau: 'hoog', titel: 'De koppeling met Meta is verlopen', uitleg: 'Zonder geldige koppeling kloppen de cijfers niet meer en werkt publiceren niet.', actie: 'Koppel opnieuw via Werkplek-koppeling of Koppelingen.' });
@@ -6556,20 +6567,32 @@ function campaignSignals(input, norms = CAMP_NORMS) {
   const rate = (a, b) => (b > 0 ? a / b : null);
   const campById = {};
   (input.campaigns || []).forEach((c) => { campById[String(c.id)] = c; });
-  const minJudge = Math.max(2 * norms.cpl, 30); // pas oordelen over "geen leads" vanaf dit bedrag
-  let anyActive = false;
+  const adsOf = (cid) => (input.ads || []).filter((a) => String(a.campaign_id) === String(cid));
+  let anyActive = false; let judged = false; let anyLeads = false;
   for (const c of input.campaigns || []) {
-    if (c.status !== 'ACTIVE') continue;
-    anyActive = true;
     const k = c.cur || {}; const pv = c.prev || {};
-    const base = { campagne: c.name || c.id };
     const spend = Number(k.spend) || 0; const leads = Number(k.leads) || 0;
-    // Net gestart (of nog niet begonnen): nog niet oordelen over "levert niet".
+    if (leads > 0) anyLeads = true;
+    const base = { campagne: c.name || c.id };
+    // Een campagne die uit staat maar in de periode wel geld uitgaf zonder leads: dat moet ook gezien worden.
+    if (c.status !== 'ACTIVE') {
+      if (leads === 0 && spend >= norms.cpl) {
+        judged = true;
+        add({ id: 'geen_leads_' + c.id, niveau: 'hoog', ...base, titel: 'Geld uitgegeven zonder leads (campagne staat nu uit)', uitleg: 'In ' + inP + ' is er geld uitgegeven, maar er kwam geen enkele lead binnen.', actie: 'Zoek uit waarom (zie ook de punten over klikken en meting) voordat de campagne weer aangaat.', cijfers: { besteed: eur(spend), leads: 0, klikken: Number(k.linkClicks) || 0 } });
+      }
+      continue;
+    }
+    anyActive = true;
+    const ads = adsOf(c.id);
+    const running = ads.filter((a) => AD_RUNNING.includes(a.status));
+    // Campagne staat aan, maar geen enkele advertentie loopt nog.
+    if (ads.length && !running.length) {
+      add({ id: 'alles_pauze_' + c.id, niveau: 'hoog', ...base, titel: 'Campagne staat aan, maar alle advertenties staan op pauze', uitleg: 'De campagne lijkt te lopen, maar er wordt niets getoond: alle ' + ads.length + ' advertenties staan uit.', actie: 'Zet een advertentie aan (of maak een nieuwe), of zet de campagne zelf ook uit zodat het overzicht klopt.' });
+    }
     const startMs = c.start_time ? new Date(c.start_time).getTime() : null;
     const fresh = startMs != null && !isNaN(startMs) && now - startMs < 3 * 86400000;
     if (spend === 0 && !(Number(k.impressions) > 0)) {
-      if (fresh) continue;
-      add({ id: 'levert_niet_' + c.id, niveau: 'aandacht', ...base, titel: 'Campagne staat aan maar levert niet', uitleg: 'De campagne staat op actief, maar heeft de afgelopen 7 dagen niets uitgegeven en niemand bereikt.', actie: 'Kijk in Meta of de advertentiesets en advertenties aan staan, of er budget is en of er een betaalprobleem is.', cijfers: { besteed_7d: eur(0) } });
+      if (!fresh && (!ads.length || running.length)) add({ id: 'levert_niet_' + c.id, niveau: 'aandacht', ...base, titel: 'Campagne staat aan maar levert niet', uitleg: 'De campagne staat op actief, maar heeft in ' + inP + ' niets uitgegeven en niemand bereikt.', actie: 'Kijk in Meta of de advertentiesets aan staan, of er budget is en of er een betaalprobleem is.', cijfers: { besteed: eur(0) } });
       continue;
     }
     const cpl = leads > 0 ? spend / leads : null;
@@ -6579,60 +6602,184 @@ function campaignSignals(input, norms = CAMP_NORMS) {
     const uctr = Number(k.reach) > 0 ? (Number(k.uLinkClicks) || 0) / Number(k.reach) * 100 : null;
     const lpLead = Number(k.landing) >= 30 ? leads / Number(k.landing) * 100 : null;
     const cpm = Number(k.impressions) >= 1000 ? spend / Number(k.impressions) * 1000 : null;
+    const clicks = Number(k.linkClicks) || 0;
     let bad = false;
-    if (leads === 0 && spend >= minJudge) {
+    if (spend < norms.cpl && leads === 0) {
+      add({ id: 'weinig_data_' + c.id, niveau: 'info', ...base, titel: 'Te weinig gegevens om te beoordelen', uitleg: 'In ' + inP + ' is maar ' + eur(spend) + ' uitgegeven. Dat is te weinig om iets te zeggen over de resultaten.', actie: 'Kies een langere periode, of laat de campagne langer lopen.', cijfers: { besteed: eur(spend) } });
+      continue;
+    }
+    judged = true;
+    if (leads === 0) {
       bad = true;
-      add({ id: 'geen_leads_' + c.id, niveau: 'hoog', ...base, titel: 'Geld uitgegeven zonder leads', uitleg: 'De afgelopen 7 dagen is er geld uitgegeven, maar er kwam geen enkele lead binnen.', actie: 'Controleer of het formulier en de pixel werken (doe zelf een testaanvraag) en kijk welke advertentie het geld uitgeeft.', cijfers: { besteed_7d: eur(spend), leads_7d: 0 } });
+      add({ id: 'geen_leads_' + c.id, niveau: 'hoog', ...base, titel: 'Geld uitgegeven zonder leads', uitleg: 'In ' + inP + ' is ' + eur(spend) + ' uitgegeven, maar er kwam geen enkele lead binnen.', actie: 'Doe zelf een testaanvraag via de advertentie en kijk of die als lead in Meta en in het dashboard verschijnt. Kijk ook welke advertentie het geld uitgeeft.', cijfers: { besteed: eur(spend), leads: 0, klikken: clicks } });
+      // Wel klikken (of paginabezoeken), maar geen leads: verdacht voor de meting.
+      if (clicks >= 50 || Number(k.landing) >= 30) add({ id: 'meting_' + c.id, niveau: 'aandacht', ...base, titel: 'Wel klikken, maar geen leads: controleer de meting', uitleg: clicks + ' keer is er doorgeklikt naar de pagina, maar Meta telt 0 leads. Dat kan aan de advertentie of de pagina liggen, maar ook aan de meting: het formulier stuurt de lead dan niet goed door naar Meta.', actie: 'Vergelijk met de leads in het dashboard over dezelfde periode. Staan daar wel leads, dan werkt de meting (pixel of formulier) niet en stuurt Meta de campagne blind.', cijfers: { klikken: clicks, paginabezoeken: Number(k.landing) || 0, leads: 0 } });
     }
     if (cpl != null && cplPrev != null && prevLeads >= 3 && cpl >= cplPrev * 1.3) {
       bad = true;
-      add({ id: 'cpl_stijgt_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead flink gestegen', uitleg: 'Een lead kost nu duidelijk meer dan de week ervoor.', actie: 'Kijk of de advertenties uitgekeken raken en zet zo nodig een nieuwe variant aan.', cijfers: { kosten_per_lead_7d: eur(cpl), kosten_per_lead_week_ervoor: eur(cplPrev), leads_7d: leads } });
-    } else if (cpl != null && cpl > norms.cpl && spend >= norms.cpl) {
+      add({ id: 'cpl_stijgt_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead flink gestegen', uitleg: 'Een lead kost nu duidelijk meer dan in de ' + dagen + ' dagen ervoor.', actie: 'Kijk of de advertenties uitgekeken raken en zet zo nodig een nieuwe variant aan.', cijfers: { kosten_per_lead: eur(cpl), kosten_per_lead_ervoor: eur(cplPrev), leads } });
+    } else if (cpl != null && cpl > norms.cpl) {
       bad = true;
-      add({ id: 'cpl_hoog_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead boven de norm', uitleg: 'Een lead kost meer dan de norm van ' + eur(norms.cpl) + '.', actie: 'Bekijk welke advertentie het duurst is en test een andere invalshoek of beeld.', cijfers: { kosten_per_lead_7d: eur(cpl), leads_7d: leads } });
+      add({ id: 'cpl_hoog_' + c.id, niveau: 'aandacht', ...base, titel: 'Kosten per lead boven de norm', uitleg: 'Een lead kost meer dan de norm van ' + eur(norms.cpl) + '.', actie: 'Bekijk welke advertentie het duurst is en test een andere invalshoek of beeld.', cijfers: { kosten_per_lead: eur(cpl), leads } });
     }
+    // Frequentie over de gekozen periode, zelfde norm als het tabblad Campagnes (vanaf 3,5 verhoogd).
     if (freq != null && freq >= norms.freq) {
       bad = true;
-      add({ id: 'freq_' + c.id, niveau: 'aandacht', ...base, titel: 'Mensen zien de advertenties te vaak', uitleg: 'Gemiddeld zag iemand de advertenties ' + freq.toFixed(1).replace('.', ',') + ' keer in een week. Dan raken ze uitgekeken.', actie: 'Zet een nieuwe advertentie (nieuw beeld of nieuwe tekst) aan, of maak de doelgroep groter.', cijfers: { frequentie_7d: freq.toFixed(1).replace('.', ',') } });
+      add({ id: 'freq_' + c.id, niveau: 'aandacht', ...base, titel: 'Mensen zien de advertenties te vaak', uitleg: 'Gemiddeld zag iemand de advertenties ' + nl(freq, 1) + ' keer in ' + inP + '. Dan raken ze uitgekeken.', actie: 'Zet een nieuwe advertentie (nieuw beeld of nieuwe tekst) aan, of maak de doelgroep groter.', cijfers: { frequentie: nl(freq, 1) } });
     }
     if (uctr != null && uctr < norms.uctr && Number(k.impressions) >= 1000) {
-      add({ id: 'ctr_' + c.id, niveau: 'aandacht', ...base, titel: 'Weinig mensen klikken op de advertentie', uitleg: 'Minder dan ' + norms.uctr + '% van de mensen die de advertentie zien, klikt erop.', actie: 'Test een sterkere eerste zin of een ander beeld dat meer opvalt.', cijfers: { unieke_ctr_7d: uctr.toFixed(2).replace('.', ',') + '%' } });
+      add({ id: 'ctr_' + c.id, niveau: 'aandacht', ...base, titel: 'Weinig mensen klikken op de advertentie', uitleg: 'Minder dan ' + norms.uctr + '% van de mensen die de advertentie zien, klikt erop.', actie: 'Test een sterkere eerste zin of een ander beeld dat meer opvalt.', cijfers: { unieke_ctr: nl(uctr, 2) + '%' } });
     }
-    if (lpLead != null && lpLead < norms.lpToLead) {
-      add({ id: 'lp_' + c.id, niveau: 'aandacht', ...base, titel: 'Bezoekers van de pagina worden geen lead', uitleg: 'Mensen komen wel op de pagina, maar weinig vullen het formulier in.', actie: 'Kijk of de pagina en het formulier goed werken op een telefoon en of het aanbod duidelijk is.', cijfers: { paginabezoeken_7d: Number(k.landing), leads_7d: leads } });
+    if (lpLead != null && lpLead < norms.lpToLead && leads > 0) {
+      add({ id: 'lp_' + c.id, niveau: 'aandacht', ...base, titel: 'Bezoekers van de pagina worden weinig lead', uitleg: 'Mensen komen wel op de pagina, maar weinig vullen het formulier in.', actie: 'Kijk of de pagina en het formulier goed werken op een telefoon en of het aanbod duidelijk is.', cijfers: { paginabezoeken: Number(k.landing), leads } });
     }
     if (cpm != null && cpm > norms.cpm) {
-      add({ id: 'cpm_' + c.id, niveau: 'aandacht', ...base, titel: 'Adverteren is duur in deze doelgroep', uitleg: 'Duizend vertoningen kosten meer dan de norm van ' + eur(norms.cpm) + '.', actie: 'Overweeg een bredere doelgroep of andere plaatsingen.', cijfers: { cpm_7d: eur(cpm) } });
+      add({ id: 'cpm_' + c.id, niveau: 'aandacht', ...base, titel: 'Adverteren is duur in deze doelgroep', uitleg: 'Duizend vertoningen kosten meer dan de norm van ' + eur(norms.cpm) + '.', actie: 'Overweeg een bredere doelgroep of andere plaatsingen.', cijfers: { cpm: eur(cpm) } });
     }
     if (!bad && cpl != null && cpl <= norms.cpl && leads >= 3) {
-      add({ id: 'goed_' + c.id, niveau: 'goed', ...base, titel: 'Campagne loopt goed', uitleg: 'De kosten per lead liggen onder de norm.', actie: 'Laat hem lopen. Wil je meer leads, verhoog het budget dan stap voor stap (hooguit 20% per keer).', cijfers: { kosten_per_lead_7d: eur(cpl), leads_7d: leads } });
+      add({ id: 'goed_' + c.id, niveau: 'goed', ...base, titel: 'Campagne loopt goed', uitleg: 'De kosten per lead liggen onder de norm.', actie: 'Laat hem lopen. Wil je meer leads, verhoog het budget dan stap voor stap (hooguit 20% per keer).', cijfers: { kosten_per_lead: eur(cpl), leads } });
     }
   }
-  // Advertenties
+  // Advertenties in campagnes die aan staan.
   const live = (input.ads || []).filter((a) => campById[String(a.campaign_id)] && campById[String(a.campaign_id)].status === 'ACTIVE');
-  // Alleen advertenties in campagnes die aan staan (een oude, uitgezette campagne is geen probleem).
   for (const a of live) {
     const base = { campagne: (campById[String(a.campaign_id)] || {}).name || '', advertentie: a.name || a.id };
     if (a.status === 'DISAPPROVED') add({ id: 'afgekeurd_' + a.id, niveau: 'hoog', ...base, titel: 'Advertentie afgekeurd door Meta', uitleg: 'Deze advertentie wordt niet getoond.', actie: 'Open de advertentie in Meta, lees de reden en pas tekst of beeld aan.' });
     else if (a.status === 'WITH_ISSUES') add({ id: 'probleem_' + a.id, niveau: 'hoog', ...base, titel: 'Advertentie heeft een probleem', uitleg: 'Meta meldt een probleem met deze advertentie.', actie: 'Open de advertentie in Meta en los het probleem op.' });
   }
   const campLeads = {};
-  live.forEach((a) => { campLeads[a.campaign_id] = (campLeads[a.campaign_id] || 0) + (Number((a.cur || {}).leads) || 0); });
+  (input.ads || []).forEach((a) => { campLeads[a.campaign_id] = (campLeads[a.campaign_id] || 0) + (Number((a.cur || {}).leads) || 0); });
   let best = null;
   for (const a of live) {
-    if (a.status !== 'ACTIVE') continue;
+    if (!AD_RUNNING.includes(a.status)) continue;
     const k = a.cur || {}; const spend = Number(k.spend) || 0; const leads = Number(k.leads) || 0;
     const base = { campagne: campById[String(a.campaign_id)].name || '', advertentie: a.name || a.id };
-    if (leads === 0 && spend >= minJudge && (campLeads[a.campaign_id] || 0) > 0) {
-      add({ id: 'ad_geen_leads_' + a.id, niveau: 'aandacht', ...base, titel: 'Advertentie kost geld zonder leads', uitleg: 'Andere advertenties in deze campagne leveren wel leads op, deze niet.', actie: 'Overweeg deze advertentie te pauzeren, zodat het budget naar de advertenties gaat die wel werken.', cijfers: { besteed_7d: eur(spend), leads_7d: 0 } });
+    if (leads === 0 && spend >= 2 * norms.cpl && (campLeads[a.campaign_id] || 0) > 0) {
+      add({ id: 'ad_geen_leads_' + a.id, niveau: 'aandacht', ...base, titel: 'Advertentie kost geld zonder leads', uitleg: 'Andere advertenties in deze campagne leveren wel leads op, deze niet.', actie: 'Overweeg deze advertentie te pauzeren, zodat het budget naar de advertenties gaat die wel werken.', cijfers: { besteed: eur(spend), leads: 0 } });
     }
     if (leads >= 3) { const cpl = spend / leads; if (cpl <= norms.cpl && (!best || cpl < best.cpl)) best = { a, cpl, leads, base }; }
   }
-  if (best) add({ id: 'beste_' + best.a.id, niveau: 'goed', ...best.base, titel: 'Deze advertentie werkt het best', uitleg: 'Van alle advertenties levert deze de goedkoopste leads op.', actie: 'Gebruik deze invalshoek als basis voor nieuwe varianten.', cijfers: { kosten_per_lead_7d: eur(best.cpl), leads_7d: best.leads } });
+  if (best) add({ id: 'beste_' + best.a.id, niveau: 'goed', ...best.base, titel: 'Deze advertentie werkt het best', uitleg: 'Van alle advertenties levert deze de goedkoopste leads op.', actie: 'Gebruik deze invalshoek als basis voor nieuwe varianten.', cijfers: { kosten_per_lead: eur(best.cpl), leads: best.leads } });
+  // Nergens leads: vergelijk de advertenties dan op klikken (alle advertenties met genoeg vertoningen, ook gepauzeerde).
+  if (!anyLeads) {
+    const withData = (input.ads || []).filter((a) => campById[String(a.campaign_id)] && (Number((a.cur || {}).impressions) || 0) >= 1000)
+      .map((a) => ({ a, ctr: (Number(a.cur.linkClicks) || 0) / Number(a.cur.impressions) * 100 }));
+    if (withData.length >= 2) {
+      withData.sort((x, y) => y.ctr - x.ctr);
+      const hi = withData[0]; const lo = withData[withData.length - 1];
+      add({ id: 'klik_beste_' + hi.a.id, niveau: 'info', campagne: campById[String(hi.a.campaign_id)].name || '', advertentie: hi.a.name || hi.a.id, titel: 'Meeste klikken: deze advertentie', uitleg: 'Er zijn nergens leads, maar op deze advertentie klikken verhoudingsgewijs de meeste mensen.', actie: 'Gebruik deze invalshoek voor de volgende test, zodra duidelijk is waarom er geen leads binnenkomen.', cijfers: { klikratio: nl(hi.ctr, 2) + '%', klikken: Number(hi.a.cur.linkClicks) || 0 } });
+      if (lo.a.id !== hi.a.id) add({ id: 'klik_minste_' + lo.a.id, niveau: 'info', campagne: campById[String(lo.a.campaign_id)].name || '', advertentie: lo.a.name || lo.a.id, titel: 'Minste klikken: deze advertentie', uitleg: 'Op deze advertentie klikken verhoudingsgewijs de minste mensen.', actie: 'Gebruik deze advertentie niet opnieuw zonder hem aan te passen.', cijfers: { klikratio: nl(lo.ctr, 2) + '%', klikken: Number(lo.a.cur.linkClicks) || 0 } });
+    }
+  }
   if (!anyActive && (input.campaigns || []).length) add({ id: 'niets_actief', niveau: 'info', titel: 'Er loopt nu geen campagne', uitleg: 'Alle gekoppelde campagnes staan uit.', actie: 'Zet een campagne aan als er geadverteerd moet worden.' });
   const order = { hoog: 0, aandacht: 1, goed: 2, info: 3 };
   out.sort((x, y) => order[x.niveau] - order[y.niveau]);
-  if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De campagnes lopen binnen de normen.', actie: 'Geen actie nodig.' });
+  // "Niets bijzonders" alleen als er echt genoeg gegevens waren om te beoordelen.
+  if (!out.length) out.push(judged
+    ? { id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De campagnes lopen binnen de normen.', actie: 'Geen actie nodig.' }
+    : { id: 'weinig_data', niveau: 'info', titel: 'Te weinig gegevens om te beoordelen', uitleg: 'In ' + inP + ' is te weinig uitgegeven om iets te zeggen.', actie: 'Kies een langere periode.' });
+  return out.slice(0, 15);
+}
+// De AI schrijft de samenvatting en de uitleg en het advies bij de gevonden punten, in gewone
+// taal (campagnes en organisch). Alleen bestaande id's worden overgenomen; lukt het niet, dan
+// blijven de standaardteksten staan. Uit: MKT_CAMP_ASSIST_AI=0.
+async function assistExplain(onderwerp, period, punten) {
+  if (!(campAssistAiOn() && aiConfigured() && punten.length && !(punten.length === 1 && punten[0].niveau === 'info'))) return { samenvatting: '', ai: false };
+  try {
+    const system = [
+      'Je bent een ervaren Nederlandse marketingspecialist die ' + onderwerp + ' nakijkt.',
+      'Je krijgt een lijst punten die al zijn gevonden met vaste controles, met de cijfers erbij. Verzin geen nieuwe punten en geen cijfers; gebruik alleen wat je krijgt.',
+      'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, geen Engelse vaktermen zonder uitleg.',
+      'Geef terug als JSON, zonder tekst eromheen: {"samenvatting": "2 of 3 zinnen: hoe gaat het en wat is het belangrijkste om te doen", "punten": [{"id": "het id van het punt", "uitleg": "wat er aan de hand is, met de cijfers", "actie": "wat je concreet doet"}]}.',
+      'Neem elk punt over met precies hetzelfde id. Gebruik nooit em-dashes. Noem nooit welke AI of tool je bent.',
+    ].join('\n');
+    const pd = period.dagen || 7;
+    const userText = 'Periode: de afgelopen ' + pd + ' volle dagen (' + period.since + ' t/m ' + period.until + '), vergeleken met de ' + pd + ' dagen daarvoor.\n\nPunten:\n'
+      + JSON.stringify(punten.map((p) => ({ id: p.id, niveau: p.niveau, titel: p.titel, campagne: p.campagne || null, advertentie: p.advertentie || null, posts: p.posts || null, uitleg: p.uitleg, actie: p.actie, cijfers: p.cijfers || null })));
+    const j = extractJson(await callClaude(system, userText, 3000));
+    const byId = {};
+    (Array.isArray(j.punten) ? j.punten : []).forEach((x) => { if (x && x.id) byId[String(x.id)] = x; });
+    punten.forEach((p) => {
+      const x = byId[p.id];
+      if (x && String(x.uitleg || '').trim()) p.uitleg = aiCleanText(x.uitleg, 600);
+      if (x && String(x.actie || '').trim()) p.actie = aiCleanText(x.actie, 400);
+    });
+    return { samenvatting: aiCleanText(j.samenvatting || '', 600), ai: true };
+  } catch (_) { return { samenvatting: '', ai: false }; }
+}
+// Roept een bestaande route intern aan (zelfde sessie), en geeft { status, body } terug.
+function runInternal(handler, req, query) {
+  return new Promise((resolve) => {
+    const fakeReq = { params: req.params, query: query || {}, session: req.session, headers: {} };
+    const fakeRes = {
+      statusCode: 200,
+      status(c) { this.statusCode = c; return this; },
+      set() { return this; },
+      json(o) { resolve({ status: this.statusCode, body: o }); return this; },
+      send(b) { resolve({ status: this.statusCode, body: b }); return this; },
+    };
+    Promise.resolve(handler(fakeReq, fakeRes)).catch((e) => resolve({ status: 500, body: { error: e && e.message ? e.message : 'fout' } }));
+  });
+}
+// Organische controles. Pure functie (getest met stubs).
+// input: { now, dagen, plan: { notReady:[{titel,wanneer,redenen}], failed:[{titel,wanneer,fout}], upcoming:n, pending:[{titel,wanneer}], changes:[{titel}] },
+//          ig: null | { configured, error, insights, prev, engagement:{avg,count}|null, split:{follower,non_follower}|null, posts:n, types:[{type,count,interactions}], best:{caption,permalink,media_type,engagement}|null, followerDelta } }
+// norms: { engagement_rate:{goed,zwak,enabled}, niet_volgers:{goed,zwak,enabled}, trend:{goed,zwak} }
+const IG_TYPE_NL = { REELS: 'Reels', VIDEO: 'Video', IMAGE: 'Foto', CAROUSEL_ALBUM: 'Carrousel' };
+function organicSignals(input, norms) {
+  const out = []; const add = (o) => out.push(o);
+  const dagen = input.dagen || 28; const inP = 'de afgelopen ' + dagen + ' dagen';
+  const pl = input.plan || {};
+  const lst = (arr) => (arr || []).slice(0, 5);
+  if ((pl.notReady || []).length) add({ id: 'niet_klaar', niveau: 'hoog', titel: pl.notReady.length === 1 ? 'Een ingeplande post gaat niet lukken' : pl.notReady.length + ' ingeplande posts gaan niet lukken', uitleg: 'Deze posts staan op automatisch publiceren, maar de controle vooraf vindt een probleem.', actie: 'Open de post en los op wat erbij staat (bijv. beeld kiezen of opnieuw koppelen).', posts: lst(pl.notReady) });
+  if ((pl.failed || []).length) add({ id: 'mislukt', niveau: 'hoog', titel: pl.failed.length === 1 ? 'Een automatische post is niet geplaatst' : pl.failed.length + ' automatische posts zijn niet geplaatst', uitleg: 'Het tijdstip is voorbij, maar de post staat niet online.', actie: 'Open de post, lees de foutmelding en plaats hem opnieuw (of plan een nieuwe tijd).', posts: lst(pl.failed) });
+  if (pl.upcoming === 0) add({ id: 'leeg', niveau: 'aandacht', titel: 'Niets ingepland voor de komende 7 dagen', uitleg: 'Er staat voor de komende week geen enkele post met een datum.', actie: 'Plan minimaal 2 posts voor de komende week, bijvoorbeeld een Reel en een carrousel.' });
+  if ((pl.pending || []).length) add({ id: 'goedkeuring', niveau: 'aandacht', titel: pl.pending.length === 1 ? 'Een post wacht op goedkeuring van de klant' : pl.pending.length + ' posts wachten op goedkeuring van de klant', uitleg: 'De datum komt dichtbij (binnen 3 dagen) en de klant heeft nog niet goedgekeurd.', actie: 'Herinner de klant eraan, of bespreek of de post zonder goedkeuring mag.', posts: lst(pl.pending) });
+  if ((pl.changes || []).length) add({ id: 'wijzigingen', niveau: 'aandacht', titel: pl.changes.length === 1 ? 'De klant vroeg om een wijziging' : 'De klant vroeg om wijzigingen bij ' + pl.changes.length + ' posts', uitleg: 'Deze posts zijn teruggestuurd met feedback.', actie: 'Pas de posts aan en stuur ze opnieuw ter goedkeuring.', posts: lst(pl.changes) });
+  const ig = input.ig;
+  if (!ig || ig.configured === false) {
+    add({ id: 'geen_ig', niveau: 'info', titel: 'Geen Instagram-cijfers', uitleg: 'Er is geen Instagram-koppeling voor deze klant, dus alleen de planning is gecontroleerd.', actie: 'Koppel Instagram bij Koppelingen om ook de resultaten te laten controleren.' });
+  } else if (!ig.insights) {
+    add({ id: 'ig_fout', niveau: 'aandacht', titel: 'De Instagram-cijfers konden niet worden opgehaald', uitleg: 'Instagram gaf geen cijfers terug' + (ig.error ? ' (' + String(ig.error).slice(0, 160) + ')' : '') + '. Vaak is de koppeling verlopen.', actie: 'Controleer de koppeling bij Koppelingen en koppel zo nodig opnieuw.' });
+  } else {
+    const I = ig.insights || {}; const P = ig.prev || {};
+    const tr = (norms && norms.trend) || { goed: 10, zwak: -10 };
+    const trend = (key, naam, min) => {
+      const c = Number(I[key]); const p = Number(P[key]);
+      if (!Number.isFinite(c) || !Number.isFinite(p) || p < min) return;
+      const pct = Math.round((c - p) / p * 100);
+      const cijfers = { deze_periode: c, periode_ervoor: p, verschil: (pct > 0 ? '+' : '') + pct + '%' };
+      if (pct <= tr.zwak) add({ id: 'trend_' + key, niveau: 'aandacht', titel: naam + ' gedaald', uitleg: naam + ' liggen in ' + inP + ' flink lager dan in de ' + dagen + ' dagen ervoor.', actie: 'Kijk welke posts in de periode ervoor goed liepen en maak meer van dat soort content.', cijfers });
+      else if (pct >= tr.goed) add({ id: 'trend_' + key, niveau: 'goed', titel: naam + ' gestegen', uitleg: naam + ' liggen in ' + inP + ' hoger dan in de ' + dagen + ' dagen ervoor.', actie: 'Ga zo door; kijk welke post de groei gaf en maak daar een vervolg op.', cijfers });
+    };
+    trend('views', 'Weergaven', 100);
+    trend('total_interactions', 'Interacties', 20);
+    trend('profile_views', 'Profielbezoeken', 20);
+    if (ig.posts === 0) add({ id: 'niets_geplaatst', niveau: 'aandacht', titel: 'Niets geplaatst op Instagram', uitleg: 'In ' + inP + ' is er geen nieuwe post op het feed geplaatst.', actie: 'Plaats minimaal 2 posts per week; zichtbaarheid zakt snel weg zonder nieuwe content.' });
+    const er = norms && norms.engagement_rate;
+    if (er && er.enabled !== false && ig.engagement && ig.engagement.count >= 2) {
+      const v = ig.engagement.avg;
+      const cijfers = { engagement: String(v).replace('.', ',') + '%', posts: ig.engagement.count };
+      if (v < er.zwak) add({ id: 'engagement', niveau: 'aandacht', titel: 'Weinig reacties op de posts', uitleg: 'Van de mensen die de posts zien, reageert, liket, bewaart of deelt maar een klein deel (norm: minimaal ' + er.zwak + '%).', actie: 'Stel een vraag in de tekst, gebruik een duidelijke eerste zin en probeer meer Reels.', cijfers });
+      else if (v >= er.goed) add({ id: 'engagement', niveau: 'goed', titel: 'Veel reacties op de posts', uitleg: 'De posts zetten mensen goed aan tot reageren, liken, bewaren of delen.', actie: 'Houd deze stijl vast.', cijfers });
+    }
+    const nv = norms && norms.niet_volgers;
+    if (nv && nv.enabled !== false && ig.split && (ig.split.follower + ig.split.non_follower) >= 100) {
+      const pct = Math.round(ig.split.non_follower / (ig.split.follower + ig.split.non_follower) * 100);
+      if (pct < nv.zwak) add({ id: 'niet_volgers', niveau: 'aandacht', titel: 'Je bereikt vooral bestaande volgers', uitleg: 'Maar ' + pct + '% van de weergaven komt van mensen die het account nog niet volgen.', actie: 'Maak Reels met een sterke eerste seconde en gebruik onderwerpen waar nieuwe mensen naar zoeken.', cijfers: { niet_volgers: pct + '%' } });
+      else if (pct >= nv.goed) add({ id: 'niet_volgers', niveau: 'goed', titel: 'Je bereikt veel nieuwe mensen', uitleg: pct + '% van de weergaven komt van mensen die het account nog niet volgen.', actie: 'Goed voor groei; zorg dat het profiel en de bio-link duidelijk zijn, zodat ze volgen of contact opnemen.', cijfers: { niet_volgers: pct + '%' } });
+    }
+    if (Number(ig.followerDelta) < 0) add({ id: 'volgers', niveau: 'aandacht', titel: 'Volgers verloren', uitleg: 'Het account heeft in ' + inP + ' netto volgers verloren.', actie: 'Kijk of er een post was die mensen heeft afgeschrikt, en plaats weer waardevolle content.', cijfers: { volgers: Number(ig.followerDelta) } });
+    const types = (ig.types || []).filter((t) => t.count >= 2);
+    if (types.length >= 2) {
+      const bestT = types.slice().sort((a, b) => (b.interactions / b.count) - (a.interactions / a.count))[0];
+      add({ id: 'beste_type', niveau: 'goed', titel: (IG_TYPE_NL[bestT.type] || bestT.type) + ' werkt het best', uitleg: 'Van de soorten posts kreeg dit type de meeste interacties per post.', actie: 'Plan de komende week meer ' + (IG_TYPE_NL[bestT.type] || bestT.type).toLowerCase() + '.', cijfers: { interacties_per_post: Math.round(bestT.interactions / bestT.count), posts: bestT.count } });
+    }
+    if (ig.best && ig.best.engagement != null) add({ id: 'beste_post', niveau: 'goed', titel: 'Deze post deed het best', uitleg: 'De post met de meeste reacties ten opzichte van het bereik' + (ig.best.caption ? ': "' + String(ig.best.caption).slice(0, 80) + '"' : '') + '.', actie: 'Maak een vervolg of een variant op deze post.', link: /^https:\/\//i.test(String(ig.best.permalink || '')) ? String(ig.best.permalink) : null, cijfers: { engagement: String(ig.best.engagement).replace('.', ',') + '%', soort: IG_TYPE_NL[ig.best.media_type] || ig.best.media_type || '' } });
+  }
+  const order = { hoog: 0, aandacht: 1, goed: 2, info: 3 };
+  out.sort((x, y) => order[x.niveau] - order[y.niveau]);
+  if (!out.length) out.push({ id: 'rustig', niveau: 'goed', titel: 'Niets bijzonders gevonden', uitleg: 'De planning en de resultaten zien er normaal uit.', actie: 'Geen actie nodig.' });
   return out.slice(0, 15);
 }
 // Telt de cijfers van een insights-regel op naar het formaat van campaignSignals.
@@ -6677,9 +6824,10 @@ router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (
       )).rows.map((r) => String(r.meta_campaign_id)).filter(Boolean));
     } catch (_) { campIds = []; }
     const today = agToday();
-    const period = { since: agAddDays(today, -7), until: agAddDays(today, -1) };
-    const prevPeriod = { since: agAddDays(today, -14), until: agAddDays(today, -8) };
-    const input = { hasAdAccount: !!(creds.token && creds.adAccount), linked: campIds.length, tokenExpires, now: Date.now(), campaigns: [], ads: [] };
+    const dagen = assistDays(req.body && req.body.dagen);
+    const period = { since: agAddDays(today, -dagen), until: agAddDays(today, -1), dagen };
+    const prevPeriod = { since: agAddDays(today, -2 * dagen), until: agAddDays(today, -dagen - 1) };
+    const input = { dagen, hasAdAccount: !!(creds.token && creds.adAccount), linked: campIds.length, tokenExpires, now: Date.now(), campaigns: [], ads: [] };
     if (input.hasAdAccount && campIds.length) {
       const token = creds.token; const acct = creds.adAccount;
       const filt = JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campIds }]);
@@ -6688,9 +6836,9 @@ router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (
       try {
         [list, cur, prev, adIns, adsList] = await Promise.all([
           graphGetAll(`${acct}/campaigns`, { fields: 'id,name,effective_status,start_time', filtering: filt, access_token: token }),
-          graphGetAll(`${acct}/insights`, { level: 'campaign', fields: 'campaign_id,' + fields, time_range: JSON.stringify(period), filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/insights`, { level: 'campaign', fields: 'campaign_id,' + fields, time_range: JSON.stringify({ since: period.since, until: period.until }), filtering: filt, access_token: token }),
           graphGetAll(`${acct}/insights`, { level: 'campaign', fields: 'campaign_id,' + fields, time_range: JSON.stringify(prevPeriod), filtering: filt, access_token: token }),
-          graphGetAll(`${acct}/insights`, { level: 'ad', fields: 'ad_id,campaign_id,' + fields, time_range: JSON.stringify(period), filtering: filt, access_token: token }),
+          graphGetAll(`${acct}/insights`, { level: 'ad', fields: 'ad_id,campaign_id,' + fields, time_range: JSON.stringify({ since: period.since, until: period.until }), filtering: filt, access_token: token }),
           graphGetAll(`${acct}/ads`, { fields: 'id,name,effective_status,campaign_id', filtering: filt, access_token: token }),
         ]);
       } catch (e) {
@@ -6703,33 +6851,80 @@ router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (
       input.ads = (adsList.data || []).map((a) => ({ id: String(a.id), name: a.name || '', campaign_id: String(a.campaign_id), status: a.effective_status || '', cur: adM[String(a.id)] || campAssistRow({}) }));
     }
     const punten = campaignSignals(input);
-    let samenvatting = '';
-    let ai = false;
-    // De AI schrijft de uitleg en het advies bij de gevonden punten, in gewone taal.
-    if (campAssistAiOn() && aiConfigured() && punten.length && !(punten.length === 1 && punten[0].niveau === 'info')) {
-      try {
-        const system = [
-          'Je bent een ervaren Nederlandse ads-specialist die de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool) nakijkt.',
-          'Je krijgt een lijst punten die al zijn gevonden met vaste controles, met de cijfers erbij. Verzin geen nieuwe punten en geen cijfers; gebruik alleen wat je krijgt.',
-          'Schrijf voor iemand zonder marketingkennis: korte zinnen, gewone woorden, geen Engelse vaktermen zonder uitleg.',
-          'Geef terug als JSON, zonder tekst eromheen: {"samenvatting": "2 of 3 zinnen: hoe gaat het en wat is het belangrijkste om te doen", "punten": [{"id": "het id van het punt", "uitleg": "wat er aan de hand is, met de cijfers", "actie": "wat je concreet doet"}]}.',
-          'Neem elk punt over met precies hetzelfde id. Gebruik nooit em-dashes. Noem nooit welke AI of tool je bent.',
-        ].join('\n');
-        const userText = 'Periode: de afgelopen 7 volle dagen (' + period.since + ' t/m ' + period.until + '), vergeleken met de 7 dagen daarvoor.\n\nPunten:\n'
-          + JSON.stringify(punten.map((p) => ({ id: p.id, niveau: p.niveau, titel: p.titel, campagne: p.campagne || null, advertentie: p.advertentie || null, uitleg: p.uitleg, actie: p.actie, cijfers: p.cijfers || null })));
-        const j = extractJson(await callClaude(system, userText, 3000));
-        const byId = {};
-        (Array.isArray(j.punten) ? j.punten : []).forEach((x) => { if (x && x.id) byId[String(x.id)] = x; });
-        punten.forEach((p) => {
-          const x = byId[p.id];
-          if (x && String(x.uitleg || '').trim()) p.uitleg = aiCleanText(x.uitleg, 600);
-          if (x && String(x.actie || '').trim()) p.actie = aiCleanText(x.actie, 400);
-        });
-        samenvatting = aiCleanText(j.samenvatting || '', 600);
-        ai = true;
-      } catch (_) { /* zonder AI: de standaardteksten blijven staan */ }
+    // Overzicht per campagne en advertentie (ook gepauzeerde), over de gekozen periode.
+    const fig = (k) => {
+      const spend = Number(k.spend) || 0; const imp = Number(k.impressions) || 0; const cl = Number(k.linkClicks) || 0; const ld = Number(k.leads) || 0;
+      return { besteed: Math.round(spend * 100) / 100, vertoningen: imp, klikken: cl, ctr: imp ? Math.round(cl / imp * 10000) / 100 : null, cpc: cl ? Math.round(spend / cl * 100) / 100 : null, leads: ld, cpl: ld ? Math.round(spend / ld * 100) / 100 : null };
+    };
+    const overzicht = input.campaigns.map((c) => ({
+      naam: c.name, status: c.status, ...fig(c.cur),
+      advertenties: input.ads.filter((a) => a.campaign_id === c.id).map((a) => ({ naam: a.name, status: a.status, ...fig(a.cur) }))
+        .sort((x, y) => y.besteed - x.besteed),
+    }));
+    const ex = await assistExplain('de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten, overzicht });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Organische assistent: de planning (uit de eigen database, met de controle vooraf van het bord)
+// en de Instagram-resultaten van de gekozen periode (7, 14, 21 of 28 dagen; precies de cijfers
+// van de rapportage, die vergelijkt met de even lange periode ervoor).
+router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, async (req, res) => {
+  try {
+    if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const now = Date.now();
+    const fmt = (d) => { try { return d ? new Date(d).toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''; } catch (_) { return ''; } };
+    // --- Planning ---
+    const rows = await withReadConnection(async (c) => (await c.query(
+      `SELECT id, title, status, scheduled_at, auto_publish, published_at, publish_error, publish_attempts, approval
+         FROM marketing.content_posts WHERE workspace_id=$1 AND client_id=$2
+          AND (scheduled_at IS NULL OR scheduled_at > now() - interval '14 days')`, [wsId, okClient]
+    )).rows);
+    const plan = { notReady: [], failed: [], upcoming: 0, pending: [], changes: [] };
+    const ts = (r) => (r.scheduled_at ? new Date(r.scheduled_at).getTime() : null);
+    let ready = {};
+    try { ready = await postReadiness(wsId, okClient); } catch (_) { ready = {}; }
+    rows.forEach((r) => {
+      const t = ts(r); const done = !!r.published_at || r.status === 'published';
+      if (t != null && t >= now && t <= now + 7 * 86400000 && !done) plan.upcoming += 1;
+      if (r.auto_publish && !done && t != null && t >= now && ready[r.id] && ready[r.id].status === 'niet_klaar') plan.notReady.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at), redenen: (ready[r.id].issues || []).slice(0, 3) });
+      if (r.auto_publish && !done && t != null && t < now - 30 * 60000 && (r.publish_error || Number(r.publish_attempts) > 0)) plan.failed.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at), fout: r.publish_error ? String(r.publish_error).slice(0, 200) : null });
+      if (r.approval === 'pending' && !done && t != null && t <= now + 3 * 86400000) plan.pending.push({ titel: r.title || '(zonder titel)', wanneer: fmt(r.scheduled_at) });
+      if (r.approval === 'changes' && !done) plan.changes.push({ titel: r.title || '(zonder titel)' });
+    });
+    // --- Instagram (zelfde cijfers als de rapportage) ---
+    const today = agToday();
+    const dagen = assistDays(req.body && req.body.dagen);
+    const period = { since: agAddDays(today, -dagen), until: agAddDays(today, -1), dagen };
+    let ig = null;
+    const mi = await runInternal(metaInsightsHandler, req, { since: period.since, until: period.until });
+    const d = mi.body || {};
+    if (mi.status === 200 && d.success) {
+      if (d.configured === false) ig = { configured: false };
+      else {
+        const errs = d.errors && typeof d.errors === 'object' ? Object.values(d.errors).filter(Boolean) : [];
+        ig = {
+          configured: true,
+          error: errs.length ? aiNeutral(String(errs[0])) : null,
+          insights: d.insights || null,
+          prev: d.insights_prev || {},
+          engagement: d.engagement_summary || null,
+          split: d.views_split || null,
+          posts: Array.isArray(d.contentTypes) ? d.contentTypes.reduce((s2, x) => s2 + (Number(x.count) || 0), 0) : null,
+          types: Array.isArray(d.contentTypes) ? d.contentTypes : [],
+          best: Array.isArray(d.topPosts) && d.topPosts.length ? d.topPosts[0] : null,
+          followerDelta: d.insights && d.insights.follower_delta != null ? d.insights.follower_delta : null,
+        };
+      }
+    } else {
+      ig = { configured: true, insights: null, error: (d && d.error) ? aiNeutral(String(d.error)) : 'onbekende fout' };
     }
-    res.json({ success: true, periode: period, samenvatting, ai, punten });
+    const norms = (await loadOrganicKpis(wsId)).kpis;
+    const punten = organicSignals({ now, plan, ig, dagen }, norms);
+    const ex = await assistExplain('de organische Instagram-content en de contentplanning van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -7430,7 +7625,9 @@ router.get('/api/mkt/overview/own-account', requireMkt, async (req, res) => {
 // Defensief: elk onderdeel apart afgeschermd. Faalt een deel, dan blijft
 // de rest werken en toont dat onderdeel gewoon geen data.
 // =======================================================================
-router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, async (req, res) => {
+// De rapportage (Instagram en advertenties) als benoemde functie, zodat de assistent precies
+// dezelfde cijfers kan gebruiken (zie runInternal).
+async function metaInsightsHandler(req, res) {
   try {
     // Klant-account mag de eigen rapportage alleen-lezen inzien; andere klanten geblokkeerd.
     if (!mktClientAllowed(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
@@ -8150,7 +8347,8 @@ router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, async (req, r
 
     res.json({ success: true, ...out });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
+}
+router.get('/api/mkt/clients/:clientId/meta-insights', requireMkt, metaInsightsHandler);
 
 // Detailstatistieken van één Instagram-post (op aanvraag, als je een post opent).
 // Vereist instagram_manage_insights; ontbreekt die, dan geven we permissionMissing
