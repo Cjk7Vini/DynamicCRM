@@ -3878,13 +3878,13 @@ async function admRun(key,fase){
 // ---- Ad Machine: Campagne-assistent ----
 // Controleert de gekoppelde campagnes van de klant (laatste 7 dagen tegen de week ervoor).
 // De punten komen uit vaste controles op de server; de uitleg is in gewone taal.
-var CA_PUNTEN=[], CA_TAB='campagnes';
+var CA_PUNTEN=[], CA_TAB='campagnes', CA_DAGEN=28; // periode: 7, 14, 21 of 28 dagen
 var CA_NIVEAU={hoog:{txt:'Direct doen',kl:'#dc2626',bg:'rgba(220,38,38,.12)'},aandacht:{txt:'Let op',kl:'#d97706',bg:'rgba(217,119,6,.12)'},goed:{txt:'Gaat goed',kl:'#16a34a',bg:'rgba(22,163,74,.12)'},info:{txt:'Info',kl:'#64748b',bg:'rgba(100,116,139,.12)'}};
 var CA_TABS={
   campagnes:{titel:'Campagnes',knop:'Controleer de campagnes',bezig:'De campagnes worden bekeken...',url:'campaign-assistant',
-    uitleg:function(n){return 'Bekijkt de campagnes van '+n+' over de afgelopen 7 dagen, vergelijkt ze met de week ervoor en zegt wat er opvalt en wat je kunt doen.';}},
+    uitleg:function(n){return 'Bekijkt de campagnes en advertenties van '+n+' over de gekozen periode, vergelijkt ze met de even lange periode ervoor en zegt wat er opvalt en wat je kunt doen.';}},
   organisch:{titel:'Organisch',knop:'Controleer de organische posts',bezig:'De planning en de Instagram-cijfers worden bekeken...',url:'organic-assistant',
-    uitleg:function(n){return 'Controleert de contentplanning van '+n+' (gaan de ingeplande posts lukken, staat er genoeg klaar, wacht er iets op de klant) en de Instagram-resultaten van de afgelopen 7 dagen.';}}
+    uitleg:function(n){return 'Controleert de contentplanning van '+n+' (gaan de ingeplande posts lukken, staat er genoeg klaar, wacht er iets op de klant) en de Instagram-resultaten van de gekozen periode.';}}
 };
 function caOpen(tab){
   var body=document.getElementById('admBody'); if(!body)return;
@@ -3895,11 +3895,28 @@ function caOpen(tab){
     +'<div class="card" style="max-width:720px">'
     +'<div style="font-size:18px;font-weight:800;margin-bottom:10px">Campagne-assistent</div>'
     +'<div style="display:flex;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:14px">'+tabBtn('campagnes')+tabBtn('organisch')+'</div>'
-    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:16px">'+t.uitleg(naam)+'</div>'
+    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:12px">'+t.uitleg(naam)+'</div>'
+    +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px"><span style="font-size:13px;font-weight:600">Periode:</span>'
+    +[7,14,21,28].map(function(n){var on=(n===CA_DAGEN);return '<button type="button" onclick="caSetDagen('+n+')" style="padding:7px 13px;font-size:13px;font-weight:700;border-radius:20px;cursor:pointer;border:1px solid '+(on?'var(--accent)':'var(--line)')+';background:'+(on?'var(--accent)':'transparent')+';color:'+(on?'#fff':'inherit')+'">'+n+' dagen</button>';}).join('')
+    +'</div>'
     +'<div id="caMsg" style="font-size:13px;color:#dc2626;margin:0 0 10px"></div>'
     +'<button class="btn btn-primary" id="caBtn" onclick="caRun()" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">'+t.knop+'</button>'
     +'</div>'
     +'<div id="caOut" style="margin-top:16px;max-width:720px"></div>';
+}
+function caSetDagen(n){ if([7,14,21,28].indexOf(n)<0)return; CA_DAGEN=n; caOpen(CA_TAB); }
+// Overzicht per campagne en advertentie (campagnes-tabblad).
+function caOverzicht(rows,dagen){
+  if(!Array.isArray(rows)||!rows.length)return '';
+  var e=function(v){return v==null?'-':('&euro; '+Number(v).toFixed(2).replace('.',','));};
+  var n=function(v){return v==null?'-':Number(v).toLocaleString('nl-NL');};
+  var pct=function(v){return v==null?'-':(String(v).replace('.',',')+'%');};
+  var st=function(s){var on=(s==='ACTIVE');return '<span style="font-size:10px;font-weight:700;padding:1px 7px;border-radius:20px;'+(on?'color:#166534;background:#dcfce7':'color:#92400e;background:#fef3c7')+'">'+(on?'Aan':(s==='PAUSED'||s==='ADSET_PAUSED'||s==='CAMPAIGN_PAUSED'?'Pauze':esc(String(s||'?').toLowerCase())))+'</span>';};
+  var th='<tr style="color:var(--muted);text-align:right;font-size:11.5px"><th style="text-align:left;padding:6px">Campagne / advertentie</th><th style="padding:6px">Besteed</th><th style="padding:6px">Vertoningen</th><th style="padding:6px">Klikken</th><th style="padding:6px">CTR</th><th style="padding:6px">Per klik</th><th style="padding:6px">Leads</th><th style="padding:6px">Per lead</th></tr>';
+  var row=function(x,sub){var td='style="padding:6px;text-align:right;white-space:nowrap'+(sub?';color:var(--muted)':'')+'"';
+    return '<tr style="border-top:1px solid var(--line);font-size:12.5px'+(sub?'':';font-weight:700')+'"><td style="padding:6px;'+(sub?'padding-left:18px;':'')+'">'+(sub?'&#8627; ':'')+esc(x.naam||'')+' '+st(x.status)+'</td><td '+td+'>'+e(x.besteed)+'</td><td '+td+'>'+n(x.vertoningen)+'</td><td '+td+'>'+n(x.klikken)+'</td><td '+td+'>'+pct(x.ctr)+'</td><td '+td+'>'+e(x.cpc)+'</td><td '+td+'>'+n(x.leads)+'</td><td '+td+'>'+e(x.cpl)+'</td></tr>';};
+  var body=rows.map(function(c){return row(c,false)+(c.advertenties||[]).map(function(a){return row(a,true);}).join('');}).join('');
+  return '<div class="card" style="margin-top:6px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Overzicht per campagne en advertentie <span style="font-weight:400;font-size:12.5px;color:var(--muted)">(afgelopen '+dagen+' dagen, ook gepauzeerde advertenties)</span></div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;min-width:640px">'+th+body+'</table></div></div>';
 }
 async function caRun(){
   if(!CURRENT_CLIENT)return;
@@ -3909,13 +3926,14 @@ async function caRun(){
   if(btn){btn.disabled=true;btn.textContent='Bezig...';}
   if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>'+t.bezig+' Dit duurt even.</div>';
   try{
-    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/'+t.url,{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:'{}'});
+    var dagen=CA_DAGEN;
+    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/'+t.url,{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({dagen:dagen})});
     var d=await r.json().catch(function(){return {};});
     if(CA_TAB!==tab)return; // intussen ander tabblad gekozen
     if(!r.ok||!d.success){ if(out)out.innerHTML=''; if(msg)msg.textContent=(d&&d.error)||'Er ging iets mis. Probeer het opnieuw.'; return; }
     CA_PUNTEN=Array.isArray(d.punten)?d.punten:[];
     var fmt=function(ymd){var p=String(ymd||'').split('-');return p.length===3?(Number(p[2])+'-'+Number(p[1])):esc(ymd||'');};
-    var head='<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Afgelopen 7 dagen'+(d.periode?(' ('+fmt(d.periode.since)+' t/m '+fmt(d.periode.until)+')'):'')+'</div>';
+    var head='<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Afgelopen '+((d.periode&&d.periode.dagen)||dagen)+' dagen'+(d.periode?(' ('+fmt(d.periode.since)+' t/m '+fmt(d.periode.until)+')'):'')+', vergeleken met de periode ervoor</div>';
     if(d.samenvatting)head+='<div class="card" style="margin-bottom:12px;font-size:14.5px;line-height:1.55"><div style="font-weight:700;margin-bottom:4px">In het kort</div>'+esc(d.samenvatting)+'</div>';
     var items=CA_PUNTEN.map(function(p,i){
       var n=CA_NIVEAU[p.niveau]||CA_NIVEAU.info;
@@ -3934,7 +3952,7 @@ async function caRun(){
         +(p.actie?'<div style="font-size:14px;line-height:1.55;margin-top:8px"><strong>Wat kun je doen:</strong> '+esc(p.actie)+'</div>':'')
         +todo+'</div>';
     }).join('');
-    if(out)out.innerHTML=head+items;
+    if(out)out.innerHTML=head+items+(tab==='campagnes'?caOverzicht(d.overzicht,(d.periode&&d.periode.dagen)||dagen):'');
   }catch(e){ if(CA_TAB===tab){ if(out)out.innerHTML=''; if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.'; } }
   finally{ if(CA_TAB===tab&&btn){btn.disabled=false;btn.textContent='Opnieuw controleren';} }
 }
