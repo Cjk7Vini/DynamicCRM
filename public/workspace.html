@@ -3750,7 +3750,11 @@ async function loadAdMachine(){
 }
 function admRenderList(){
   var body=document.getElementById('admBody'); if(!body)return;
-  var cards=(ADM_CONFIG||[]).map(function(s){
+  // Vaste kaart: de Campagne-assistent (controleert de campagnes van deze klant).
+  var assist='<div class="card" style="cursor:pointer;margin:0;border:1px solid var(--accent)" onclick="caOpen()">'
+    +'<div style="font-size:15px;font-weight:700;margin-bottom:4px">Campagne-assistent</div>'
+    +'<div style="font-size:13px;color:var(--muted);line-height:1.5">Controleert de campagnes van deze klant en zegt in gewone taal wat er opvalt en wat je kunt doen.</div></div>';
+  var cards=assist+(ADM_CONFIG||[]).map(function(s){
     return '<div class="card" style="cursor:pointer;margin:0" onclick="admOpen(\''+escJs(s.key)+'\')">'
       +'<div style="font-size:15px;font-weight:700;margin-bottom:4px">'+esc(s.title)+'</div>'
       +'<div style="font-size:13px;color:var(--muted);line-height:1.5">'+esc(s.desc)+'</div></div>';
@@ -3870,6 +3874,67 @@ async function admRun(key,fase){
   }finally{
     if(btn){btn.disabled=false;btn.textContent=btnLabel;}
   }
+}
+// ---- Ad Machine: Campagne-assistent ----
+// Controleert de gekoppelde campagnes van de klant (laatste 7 dagen tegen de week ervoor).
+// De punten komen uit vaste controles op de server; de uitleg is in gewone taal.
+var CA_PUNTEN=[];
+var CA_NIVEAU={hoog:{txt:'Direct doen',kl:'#dc2626',bg:'rgba(220,38,38,.12)'},aandacht:{txt:'Let op',kl:'#d97706',bg:'rgba(217,119,6,.12)'},goed:{txt:'Gaat goed',kl:'#16a34a',bg:'rgba(22,163,74,.12)'},info:{txt:'Info',kl:'#64748b',bg:'rgba(100,116,139,.12)'}};
+function caOpen(){
+  var body=document.getElementById('admBody'); if(!body)return;
+  CA_PUNTEN=[];
+  body.innerHTML='<div style="margin-bottom:12px"><a href="#" onclick="admRenderList();return false;" style="font-size:13px;color:var(--muted)">&larr; Terug naar de Ad Machine</a></div>'
+    +'<div class="card" style="max-width:720px">'
+    +'<div style="font-size:18px;font-weight:800;margin-bottom:4px">Campagne-assistent</div>'
+    +'<div style="font-size:13.5px;color:var(--muted);line-height:1.5;margin-bottom:16px">Bekijkt de campagnes van '+esc((CURRENT_CLIENT&&CURRENT_CLIENT.name)||'deze klant')+' over de afgelopen 7 dagen, vergelijkt ze met de week ervoor en zegt wat er opvalt en wat je kunt doen.</div>'
+    +'<div id="caMsg" style="font-size:13px;color:#dc2626;margin:0 0 10px"></div>'
+    +'<button class="btn btn-primary" id="caBtn" onclick="caRun()" style="width:100%;padding:13px;font-size:15.5px;font-weight:700">Controleer de campagnes</button>'
+    +'</div>'
+    +'<div id="caOut" style="margin-top:16px;max-width:720px"></div>';
+}
+async function caRun(){
+  if(!CURRENT_CLIENT)return;
+  var btn=document.getElementById('caBtn'), out=document.getElementById('caOut'), msg=document.getElementById('caMsg');
+  if(msg)msg.textContent='';
+  if(btn){btn.disabled=true;btn.textContent='Bezig...';}
+  if(out)out.innerHTML='<div class="card" style="color:var(--muted);font-size:13.5px"><span class="ws-spin"></span>De campagnes worden bekeken... Dit duurt even.</div>';
+  try{
+    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/campaign-assistant',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:'{}'});
+    var d=await r.json().catch(function(){return {};});
+    if(!r.ok||!d.success){ if(out)out.innerHTML=''; if(msg)msg.textContent=(d&&d.error)||'Er ging iets mis. Probeer het opnieuw.'; return; }
+    CA_PUNTEN=Array.isArray(d.punten)?d.punten:[];
+    var fmt=function(ymd){var p=String(ymd||'').split('-');return p.length===3?(Number(p[2])+'-'+Number(p[1])):esc(ymd||'');};
+    var head='<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Afgelopen 7 dagen'+(d.periode?(' ('+fmt(d.periode.since)+' t/m '+fmt(d.periode.until)+')'):'')+'</div>';
+    if(d.samenvatting)head+='<div class="card" style="margin-bottom:12px;font-size:14.5px;line-height:1.55"><div style="font-weight:700;margin-bottom:4px">In het kort</div>'+esc(d.samenvatting)+'</div>';
+    var items=CA_PUNTEN.map(function(p,i){
+      var n=CA_NIVEAU[p.niveau]||CA_NIVEAU.info;
+      var waar=[p.campagne?('Campagne: '+esc(p.campagne)):'',p.advertentie?('Advertentie: '+esc(p.advertentie)):''].filter(Boolean).join(' &middot; ');
+      var cijfers=p.cijfers?Object.keys(p.cijfers).map(function(k){return '<span style="font-size:11.5px;background:var(--panel-2);border:1px solid var(--line);border-radius:20px;padding:2px 9px">'+esc(k.replace(/_/g,' ').replace(/ 7d$/,' (7 dagen)'))+': <strong>'+esc(p.cijfers[k])+'</strong></span>';}).join(' '):'';
+      var todo=(p.niveau==='hoog'||p.niveau==='aandacht')?('<button class="btn btn-ghost" id="caTodo'+i+'" onclick="caToTodo('+i+')" style="padding:6px 12px;font-size:12.5px;margin-top:10px">Zet in To do</button>'):'';
+      return '<div class="card" style="margin-bottom:10px;border-left:5px solid '+n.kl+'">'
+        +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px"><span style="font-size:11px;font-weight:800;color:'+n.kl+';background:'+n.bg+';border-radius:20px;padding:2px 10px;text-transform:uppercase;letter-spacing:.3px">'+n.txt+'</span><span style="font-size:15px;font-weight:700">'+esc(p.titel||'')+'</span></div>'
+        +(waar?'<div style="font-size:12px;color:var(--muted);margin-bottom:6px">'+waar+'</div>':'')
+        +'<div style="font-size:14px;line-height:1.55">'+esc(p.uitleg||'')+'</div>'
+        +(cijfers?'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'+cijfers+'</div>':'')
+        +(p.actie?'<div style="font-size:14px;line-height:1.55;margin-top:8px"><strong>Wat kun je doen:</strong> '+esc(p.actie)+'</div>':'')
+        +todo+'</div>';
+    }).join('');
+    if(out)out.innerHTML=head+items;
+  }catch(e){ if(out)out.innerHTML=''; if(msg)msg.textContent='Netwerkfout. Probeer het opnieuw.'; }
+  finally{ if(btn){btn.disabled=false;btn.textContent='Opnieuw controleren';} }
+}
+// Zet een punt als taak in de agenda van deze klant (vandaag, prioriteit hoog bij "Direct doen").
+async function caToTodo(i){
+  var p=CA_PUNTEN[i]; if(!p||!CURRENT_CLIENT)return;
+  var b=document.getElementById('caTodo'+i); if(b){b.disabled=true;b.textContent='Bezig...';}
+  var title=(p.titel||'Campagne')+(p.advertentie?(' ('+p.advertentie+')'):(p.campagne?(' ('+p.campagne+')'):''));
+  try{
+    var r=await fetch('/api/mkt/agenda/items',{method:'POST',credentials:'include',headers:{'content-type':'application/json'},body:JSON.stringify({title:title.slice(0,480),client_id:CURRENT_CLIENT.id,planned_date:agToday(),priority:p.niveau==='hoog'?'hoog':'normaal',item_type:'taak'})});
+    var d=await r.json().catch(function(){return {};});
+    if(r.ok&&d.success){ if(b){b.textContent='In To do gezet';} return; }
+    if(b){b.disabled=false;b.textContent='Zet in To do';}
+    var msg=document.getElementById('caMsg'); if(msg)msg.textContent=(r.status===503)?'De agenda is nog niet ingeschakeld.':((d&&d.error)||'Kon de taak niet toevoegen.');
+  }catch(e){ if(b){b.disabled=false;b.textContent='Zet in To do';} }
 }
 // ---- Ad Machine: automatisch zoeken in de Meta Ad Library ----
 var ADM_LIB_ADS=[];
