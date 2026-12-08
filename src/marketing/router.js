@@ -830,7 +830,6 @@ async function sendPwChangedMail(email) {
     `<p>Was jij dit? Dan hoef je niets te doen.</p>` +
     `<p>Was jij dit niet? Neem dan direct contact op met support.</p>` +
     `<p style="margin:22px 0"><a href="${mailEsc(mailto)}" style="display:inline-block;background:#0e7490;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 20px;border-radius:8px">Neem direct contact op met support</a></p>` +
-    `<p style="font-size:13px;color:#6b7280">Werkt de knop niet? Mail naar <a href="mailto:${mailEsc(support)}">${mailEsc(support)}</a>.</p>` +
     `<p>Marketing Studio</p></div>`;
   return _mktMailer({ ...(from ? { from } : {}), to: email, subject: 'Je wachtwoord is gewijzigd', text, html });
 }
