@@ -1322,16 +1322,24 @@ async function clientItemsEnhancedAvailable() {
 // Toewijzen mag aan teamleden en (sinds november 2026) ook aan klant-logins van DEZELFDE
 // werkplek. Nooit aan accounts van een andere werkplek. Terugval: MKT_ASSIGN_CLIENTS=0.
 function assignClientsOn() { return process.env.MKT_ASSIGN_CLIENTS !== '0'; }
-async function validateAssignee(wsId, val, allowClients = true) {
+// Een klant-login mag alleen bij een taak of post van zijn eigen klant (december 2026: in het
+// postvenster van Soestdijk stonden de klant-logins van alle klanten van de werkplek). Wie er al op
+// stond (keepId) blijft staan, zodat bestaande toewijzingen niet stil verdwijnen.
+// Oude werking (alle klant-logins van de werkplek): MKT_ASSIGN_SAME_CLIENT=0.
+function assignSameClientOn() { return process.env.MKT_ASSIGN_SAME_CLIENT !== '0'; }
+async function validateAssignee(wsId, val, allowClients = true, clientId, keepId) {
   if (val === undefined || val === null || val === '') return null;
   const id = parseInt(val, 10);
   if (!Number.isInteger(id)) return null;
-  const ok = await withReadConnection(async (c) => (await c.query(
-    (assignClientsOn() && allowClients)
-      ? 'SELECT 1 FROM marketing.accounts WHERE id=$1 AND workspace_id=$2'
-      : "SELECT 1 FROM marketing.accounts WHERE id=$1 AND workspace_id=$2 AND role <> 'client'", [id, wsId]
+  if (keepId != null && String(keepId) === String(id)) return id;
+  const row = await withReadConnection(async (c) => (await c.query(
+    'SELECT role, client_id FROM marketing.accounts WHERE id=$1 AND workspace_id=$2', [id, wsId]
   )).rows[0]);
-  return ok ? id : null;
+  if (!row) return null;
+  if (row.role !== 'client') return id;
+  if (!(assignClientsOn() && allowClients)) return null;
+  if (!assignSameClientOn()) return id;
+  return (clientId != null && row.client_id != null && String(row.client_id) === String(clientId)) ? id : null;
 }
 function validateDueDate(val) {
   if (val === undefined || val === null || val === '') return null;
@@ -1745,17 +1753,22 @@ function sanitizeChecklist(input) {
   })).filter((x) => x.text);
 }
 // Alleen accounts van deze workspace (team, en klant-logins tenzij MKT_ASSIGN_CLIENTS=0) als toegewezen personen.
-async function sanitizeAssignees(wsId, input) {
+async function sanitizeAssignees(wsId, input, clientId, keepIds) {
   if (!Array.isArray(input) || !input.length) return [];
   const ids = [...new Set(input.map((x) => parseInt(x, 10)).filter(Number.isInteger))];
   if (!ids.length) return [];
+  const keep = new Set((keepIds || []).map((x) => parseInt(x, 10)).filter(Number.isInteger));
   const rows = await withReadConnection(async (c) => (await c.query(
-    assignClientsOn()
-      ? 'SELECT id FROM marketing.accounts WHERE workspace_id=$1 AND id = ANY($2::int[])'
-      : "SELECT id FROM marketing.accounts WHERE workspace_id=$1 AND role <> 'client' AND id = ANY($2::int[])", [wsId, ids]
+    'SELECT id, role, client_id FROM marketing.accounts WHERE workspace_id=$1 AND id = ANY($2::int[])', [wsId, ids]
   )).rows);
+  // Team altijd; klant-login alleen van de klant van de post (of als hij er al op stond).
+  const okSet = new Set(rows.filter((r) => {
+    if (r.role !== 'client') return true;
+    if (!assignClientsOn()) return false;
+    if (!assignSameClientOn() || keep.has(r.id)) return true;
+    return clientId != null && r.client_id != null && String(r.client_id) === String(clientId);
+  }).map((r) => r.id));
   // Volgorde van de invoer aanhouden.
-  const okSet = new Set(rows.map((r) => r.id));
   return ids.filter((x) => okSet.has(x));
 }
 // Blokken opschonen: max 30 blokken, tekst max 4000 tekens, type text|media.
@@ -1997,7 +2010,7 @@ router.post('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => 
     const pubCh = await normalizePublishChannel(isClient ? undefined : publish_channel);
     const extras = await postExtrasAvailable();
     const assignees = extras
-      ? (isClient ? await clientAssignees(wsId, req.body && req.body.assignees, []) : await sanitizeAssignees(wsId, req.body && req.body.assignees))
+      ? (isClient ? await clientAssignees(wsId, req.body && req.body.assignees, []) : await sanitizeAssignees(wsId, req.body && req.body.assignees, okClient, []))
       : [];
     const checklist = extras ? (sanitizeChecklist(req.body && req.body.checklist) || []) : [];
     const row = await withWriteConnection(async (c) => (await c.query(
@@ -2153,7 +2166,14 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
       }
     }
     if (extras && b.assignees !== undefined) {
-      const a = isClient ? await clientAssignees(wsId, b.assignees, clientPost.assignees) : await sanitizeAssignees(wsId, b.assignees);
+      let a;
+      if (isClient) a = await clientAssignees(wsId, b.assignees, clientPost.assignees);
+      else {
+        const ap = await withReadConnection(async (c) => (await c.query(
+          'SELECT client_id, assignees FROM marketing.content_posts WHERE id=$1 AND workspace_id=$2', [req.params.id, wsId]
+        )).rows[0]);
+        a = await sanitizeAssignees(wsId, b.assignees, ap ? ap.client_id : null, ap ? ap.assignees : []);
+      }
       sets.push(`assignees=$${i++}`); vals.push(a);
     }
     if (extras && b.checklist !== undefined) { const cl = sanitizeChecklist(b.checklist) || []; sets.push(`checklist=$${i++}::jsonb`); vals.push(JSON.stringify(cl)); }
@@ -2418,7 +2438,7 @@ router.post('/api/mkt/clients/:clientId/items', requireMkt, async (req, res) => 
     let url = String((req.body && req.body.url) || '').trim().slice(0, 2000) || null;
     if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
     const enhanced = await clientItemsEnhancedAvailable();
-    const assignee = enhanced ? await validateAssignee(wsId, req.body && req.body.assignee_account_id, mktCanManage(req)) : null;
+    const assignee = enhanced ? await validateAssignee(wsId, req.body && req.body.assignee_account_id, mktCanManage(req), okClient) : null;
     const due = enhanced ? validateDueDate(req.body && req.body.due_date) : null;
     const row = await withWriteConnection(async (c) => (await c.query(
       enhanced
@@ -2446,7 +2466,9 @@ router.patch('/api/mkt/clients/:clientId/items/:id', requireMkt, async (req, res
     if (b.title !== undefined) { if (!String(b.title).trim()) return res.status(400).json({ error: 'Titel mag niet leeg zijn' }); sets.push(`title=$${i++}`); vals.push(String(b.title).trim().slice(0, 500)); }
     if (b.url !== undefined) { let u = String(b.url || '').trim().slice(0, 2000); if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u; sets.push(`url=$${i++}`); vals.push(u || null); }
     if (b.done !== undefined) { sets.push(`done=$${i++}`); vals.push(b.done === true); }
-    if (enhanced && b.assignee_account_id !== undefined) { const a = await validateAssignee(wsId, b.assignee_account_id, mktCanManage(req)); sets.push(`assignee_account_id=$${i++}`); vals.push(a); }
+    if (enhanced && b.assignee_account_id !== undefined) {
+      const curA = await withReadConnection(async (c) => (await c.query('SELECT assignee_account_id FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND client_id=$3', [req.params.id, wsId, okClient])).rows[0]);
+      const a = await validateAssignee(wsId, b.assignee_account_id, mktCanManage(req), okClient, curA ? curA.assignee_account_id : null); sets.push(`assignee_account_id=$${i++}`); vals.push(a); }
     if (enhanced && b.due_date !== undefined) { const dd = validateDueDate(b.due_date); sets.push(`due_date=$${i++}`); vals.push(dd); }
     if (!sets.length) return res.status(400).json({ error: 'Niets om bij te werken' });
     vals.push(req.params.id, wsId, okClient);
@@ -2487,7 +2509,7 @@ router.get('/api/mkt/members', requireMkt, async (req, res) => {
     let clientMembers = [];
     if (assignClientsOn() && mktCanManage(req)) {
       clientMembers = await withReadConnection(async (c) => (await c.query(
-        `SELECT a.id, COALESCE(a.full_name, a.email) AS name, a.email, cl.name AS client_name
+        `SELECT a.id, COALESCE(a.full_name, a.email) AS name, a.email, a.client_id, cl.name AS client_name
            FROM marketing.accounts a
            LEFT JOIN marketing.clients cl ON cl.id = a.client_id AND cl.workspace_id = a.workspace_id
           WHERE a.workspace_id=$1 AND a.role = 'client' AND a.active=true
@@ -2846,7 +2868,7 @@ router.get('/api/mkt/agenda/today', requireMkt, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // Velden van een taak uit het verzoek halen en controleren.
-async function agFields(req, b, partial, keepAssignee) {
+async function agFields(req, b, partial, keepAssignee, curClientId) {
   const wsId = req.session.mkt.workspaceId;
   const v = {};
   const isClient = mktClientLocked(req);
@@ -2873,8 +2895,12 @@ async function agFields(req, b, partial, keepAssignee) {
   if (b.item_type !== undefined) { if (!AG_TYPES.includes(b.item_type)) return { error: 'Ongeldig type' }; v.item_type = b.item_type; }
   if (b.assignee_account_id !== undefined) {
     // Klant-login kiest alleen het team; wie er al op stond blijft staan.
+    // Team: een klant-login alleen bij een taak van zijn eigen klant. Wie er al op stond blijft staan,
+    // zolang de taak bij dezelfde klant blijft.
+    const taskClient = v.client_id !== undefined ? v.client_id : (curClientId == null ? null : curClientId);
+    const sameClient = v.client_id === undefined || String(v.client_id) === String(curClientId);
     if (isClient && keepAssignee != null && String(b.assignee_account_id) === String(keepAssignee)) v.assignee_account_id = keepAssignee;
-    else v.assignee_account_id = await validateAssignee(wsId, b.assignee_account_id, !isClient);
+    else v.assignee_account_id = await validateAssignee(wsId, b.assignee_account_id, !isClient, taskClient, sameClient ? keepAssignee : null);
   }
   if (b.url !== undefined) { let u = String(b.url || '').trim().slice(0, 2000); if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u; v.url = u || null; }
   if (b.done !== undefined) v.done = b.done === true;
@@ -2935,7 +2961,7 @@ router.patch('/api/mkt/agenda/items/:id', requireMkt, async (req, res) => {
       "SELECT id, kind, client_id, assignee_account_id FROM marketing.client_items WHERE id=$1 AND workspace_id=$2 AND kind IN ('todo','todo_series')", [req.params.id, wsId]
     )).rows[0]);
     if (!cur || !agOwnRow(req, cur)) return res.status(404).json({ error: 'Taak niet gevonden' });
-    const r = await agFields(req, req.body || {}, true, cur.assignee_account_id);
+    const r = await agFields(req, req.body || {}, true, cur.assignee_account_id, cur.client_id);
     if (r.error) return res.status(400).json({ error: r.error });
     const v = r.v;
     if (cur.kind === 'todo') { delete v.recur; delete v.recur_until; }
@@ -2971,7 +2997,7 @@ router.post('/api/mkt/agenda/series/:id/occurrence', requireMkt, async (req, res
     const action = b.action === 'skip' ? 'skip' : 'update';
     let v = {};
     if (action === 'update') {
-      const r = await agFields(req, b.changes || {}, true, s.assignee_account_id);
+      const r = await agFields(req, b.changes || {}, true, s.assignee_account_id, s.client_id);
       if (r.error) return res.status(400).json({ error: r.error });
       v = r.v; delete v.recur; delete v.recur_until;
     }
