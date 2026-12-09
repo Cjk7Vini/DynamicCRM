@@ -3024,7 +3024,13 @@ function agFillSelects(clientVal,assigneeVal,assigneeName){
   cs.value=clientVal!=null&&clientVal!==''?String(clientVal):'intern';
   cs.disabled=!!AG.fixed;
   var asg=document.getElementById('agAssignee');
-  asg.innerHTML=memberOptions(assigneeVal==null?'':assigneeVal);
+  asg.innerHTML=memberOptions(assigneeVal==null?'':assigneeVal,cs.value);
+  // Andere klant gekozen: de lijst opnieuw vullen met de klant-logins van die klant.
+  cs.onchange=function(){
+    var cur=asg.value, m=cur?MKT_CLIENT_MEMBERS.filter(function(x){return String(x.id)===String(cur);})[0]:null;
+    if(m&&String(m.client_id)!==String(cs.value))cur=''; // klant-login van een andere klant gaat eraf
+    asg.innerHTML=memberOptions(cur,cs.value); asg.value=cur;
+  };
   // Staat er iemand op die niet in de lijst staat (bijv. een klant-login), laat die dan staan;
   // anders zou opslaan de toewijzing wissen.
   if(assigneeVal!=null&&assigneeVal!==''&&asg.value!==String(assigneeVal)&&assigneeName){
@@ -3243,12 +3249,21 @@ function memberById(id){
   for(var i=0;i<all.length;i++){if(String(all[i].id)===String(id))return all[i];}
   return null;
 }
-function memberOptions(sel){
+// Klant-logins alleen van die klant (plus wie er al op staat); bij een interne taak geen klant-logins.
+function clientMembersFor(clientId,keep){
+  var k=(keep||[]).map(String);
+  return MKT_CLIENT_MEMBERS.filter(function(m){
+    if(k.indexOf(String(m.id))>=0)return true;
+    return clientId!=null&&clientId!==''&&clientId!=='intern'&&m.client_id!=null&&String(m.client_id)===String(clientId);
+  });
+}
+function memberOptions(sel,clientId){
   var opt=function(m,lbl){return '<option value="'+m.id+'"'+((String(sel)===String(m.id))?' selected':'')+'>'+esc(lbl)+'</option>';};
   var h='<option value="">Niemand</option>';
-  if(MKT_CLIENT_MEMBERS.length){
+  var cm=clientMembersFor(clientId,(sel!=null&&sel!=='')?[sel]:[]);
+  if(cm.length){
     h+='<optgroup label="Team">'+MKT_MEMBERS.map(function(m){return opt(m,m.name||m.email);}).join('')+'</optgroup>';
-    h+='<optgroup label="Klant-logins">'+MKT_CLIENT_MEMBERS.map(function(m){return opt(m,memberLabel(m));}).join('')+'</optgroup>';
+    h+='<optgroup label="Klant-logins">'+cm.map(function(m){return opt(m,memberLabel(m));}).join('')+'</optgroup>';
   } else {
     h+=MKT_MEMBERS.map(function(m){return opt(m,m.name||m.email);}).join('');
   }
@@ -3271,7 +3286,7 @@ async function loadClientItems(kind){
     if(kind==='todo'&&enh){
       add='<div class="card" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">'+
         '<input id="ci_title_todo" placeholder="'+esc(c.ph)+'" style="flex:2;min-width:150px">'+
-        '<select id="ci_assignee_todo" style="flex:1;min-width:120px;width:auto" title="Toewijzen aan">'+memberOptions('')+'</select>'+
+        '<select id="ci_assignee_todo" style="flex:1;min-width:120px;width:auto" title="Toewijzen aan">'+memberOptions('',CURRENT_CLIENT?CURRENT_CLIENT.id:null)+'</select>'+
         '<input type="date" id="ci_due_todo" style="flex:0 0 150px;width:auto" title="Deadline">'+
         '<input id="ci_url_todo" placeholder="'+esc(c.urlPh)+'" style="flex:1;min-width:120px">'+
         '<button class="btn btn-primary" style="padding:8px 14px" onclick="addClientItem(\'todo\')">Toevoegen</button></div>';
@@ -3288,7 +3303,7 @@ async function loadClientItems(kind){
       if(kind==='todo'&&enh){
         if(!it.done&&myId&&String(it.assignee_account_id)===String(myId))myOpen++;
         var overdue=(it.due_date&&!it.done&&it.due_date<today);
-        var asSel='<select onchange="updateItemField('+it.id+',\'todo\',\'assignee_account_id\',this.value)" style="width:auto;flex:0 0 auto;min-width:120px" title="Toewijzen aan">'+memberOptions(it.assignee_account_id)+'</select>';
+        var asSel='<select onchange="updateItemField('+it.id+',\'todo\',\'assignee_account_id\',this.value)" style="width:auto;flex:0 0 auto;min-width:120px" title="Toewijzen aan">'+memberOptions(it.assignee_account_id,CURRENT_CLIENT?CURRENT_CLIENT.id:null)+'</select>';
         var dueInput='<input type="date" value="'+esc(it.due_date||'')+'" onchange="updateItemField('+it.id+',\'todo\',\'due_date\',this.value)" style="width:auto;flex:0 0 150px;'+(overdue?'border-color:#dc2626;color:#dc2626':'')+'" title="Deadline">';
         second='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">'+asSel+dueInput+(overdue?'<span style="font-size:11px;color:#dc2626;font-weight:700">Over tijd</span>':'')+'</div>';
       }
@@ -5848,7 +5863,7 @@ function pfCoverClear(){PF_COVER='';renderPfCover();}
 var POST_EXTRAS=false, POST_ACTIVITY=false, PF_ASSIGNEES=[], PF_CHECKLIST=[];
 function renderPfAssignees(){
   var box=document.getElementById('pfAssignees'); if(!box)return;
-  var _pfAll=MKT_MEMBERS.concat(MKT_CLIENT_MEMBERS);
+  var _pfAll=MKT_MEMBERS.concat(clientMembersFor(CURRENT_CLIENT?CURRENT_CLIENT.id:null,PF_ASSIGNEES));
   box.innerHTML=_pfAll.length?_pfAll.map(function(m){var on=PF_ASSIGNEES.map(String).indexOf(String(m.id))>=0;return '<button type="button" onclick="togglePfAssignee('+m.id+')" style="font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;cursor:pointer;border:1px solid var(--accent);background:'+(on?'var(--accent)':'transparent')+';color:'+(on?'#fff':'var(--accent)')+'">'+esc(memberLabel(m))+'</button>';}).join(''):'<span style="font-size:12px;color:var(--muted)">Geen teamleden gevonden.</span>';
 }
 function togglePfAssignee(id){var s=PF_ASSIGNEES.map(String);var k=String(id);var i=s.indexOf(k);if(i>=0)PF_ASSIGNEES.splice(i,1);else PF_ASSIGNEES.push(id);renderPfAssignees();}
