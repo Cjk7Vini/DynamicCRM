@@ -4606,12 +4606,33 @@ async function switchDeadClientToWorkspace(row) {
   try { await graphGet('me', { fields: 'id', access_token: wsTok }); }
   catch (e) { return { ok: false, reason: 'de werkplek-login werkt ook niet (' + ((e && e.message) || 'fout') + ')' }; }
   const checks = [];
-  if (row.meta_page_id) checks.push(['pagina ' + row.meta_page_id, String(row.meta_page_id)]);
-  if (row.meta_ig_user_id) checks.push(['Instagram ' + row.meta_ig_user_id, String(row.meta_ig_user_id)]);
-  if (row.meta_ad_account_id && normalizeAdAccount(row.meta_ad_account_id)) checks.push(['advertentieaccount ' + normalizeAdAccount(row.meta_ad_account_id), normalizeAdAccount(row.meta_ad_account_id)]);
-  for (const [what, id] of checks) {
-    try { await graphGet(id, { fields: 'id', access_token: wsTok }); }
-    catch (e) { return { ok: false, reason: 'de werkplek-login heeft geen toegang tot ' + what + ' (' + ((e && e.message) || 'fout') + ')' }; }
+  // Pagina en Instagram: ze moeten in de lijst staan van pagina's die deze login echt beheert
+  // (me/accounts). Alleen het ID opvragen zegt niets: een pagina is openbaar en dat lukt met elk token.
+  if (row.meta_page_id || row.meta_ig_user_id) {
+    let pages;
+    try { pages = (await graphGetAll('me/accounts', { fields: 'id,instagram_business_account{id},connected_instagram_account{id}', access_token: wsTok })).data || []; }
+    catch (e) { return { ok: false, reason: 'de pagina\'s van de werkplek-login zijn niet op te vragen (' + ((e && e.message) || 'fout') + ')' }; }
+    const pageIds = new Set(pages.map((p) => String(p.id)));
+    const igIds = new Set();
+    pages.forEach((p) => {
+      if (p.instagram_business_account && p.instagram_business_account.id) igIds.add(String(p.instagram_business_account.id));
+      if (p.connected_instagram_account && p.connected_instagram_account.id) igIds.add(String(p.connected_instagram_account.id));
+    });
+    if (row.meta_page_id) {
+      if (!pageIds.has(String(row.meta_page_id))) return { ok: false, reason: 'de werkplek-login beheert pagina ' + row.meta_page_id + ' niet' };
+      checks.push('pagina ' + row.meta_page_id);
+    }
+    if (row.meta_ig_user_id) {
+      if (!igIds.has(String(row.meta_ig_user_id))) return { ok: false, reason: 'de werkplek-login heeft geen toegang tot Instagram ' + row.meta_ig_user_id };
+      checks.push('Instagram ' + row.meta_ig_user_id);
+    }
+  }
+  // Advertentieaccount: opvragen lukt alleen met echte toegang.
+  const act = row.meta_ad_account_id ? normalizeAdAccount(row.meta_ad_account_id) : '';
+  if (act) {
+    try { await graphGet(act, { fields: 'id,account_status', access_token: wsTok }); }
+    catch (e) { return { ok: false, reason: 'de werkplek-login heeft geen toegang tot advertentieaccount ' + act + ' (' + ((e && e.message) || 'fout') + ')' }; }
+    checks.push('advertentieaccount ' + act);
   }
   // Alleen wegnemen als het token intussen niet veranderd is (bijv. net opnieuw gekoppeld).
   const n = await withWriteConnection(async (c) => {
@@ -4621,7 +4642,7 @@ async function switchDeadClientToWorkspace(row) {
       return (await c.query('UPDATE marketing.client_integrations SET meta_access_token=NULL WHERE client_id=$1 AND workspace_id=$2 AND meta_access_token=$3', [row.client_id, row.workspace_id, row.meta_access_token])).rowCount;
     }
   });
-  return n ? { ok: true, checked: checks.map((x) => x[0]) } : { ok: false, reason: 'het token is intussen gewijzigd; niets aangepast' };
+  return n ? { ok: true, checked: checks } : { ok: false, reason: 'het token is intussen gewijzigd; niets aangepast' };
 }
 
 // Automatische token-verversing (EasyCron). Roep periodiek aan, bijv. wekelijks:
