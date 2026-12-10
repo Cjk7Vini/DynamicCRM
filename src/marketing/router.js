@@ -4562,9 +4562,14 @@ async function metaTokenOwnerApp(token) {
 }
 // Mail naar support na de cron als verlengen mislukte of een koppeling binnen 14 dagen verloopt.
 function tokenMailOn() { return process.env.MKT_TOKEN_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS); }
-async function sendTokenAlertMail(failures, expiring) {
+async function sendTokenAlertMail(failures, expiring, switched) {
   const fmt = (d) => d ? new Date(d).toLocaleDateString('nl-NL', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric' }) : '';
   const lines = [];
+  if (switched && switched.length) {
+    lines.push('Automatisch opgelost:');
+    switched.forEach((f) => lines.push('- ' + f));
+    lines.push('');
+  }
   if (failures.length) {
     lines.push('Verlengen mislukt:');
     failures.forEach((f) => lines.push('- ' + f));
@@ -4576,11 +4581,68 @@ async function sendTokenAlertMail(failures, expiring) {
     lines.push('');
   }
   lines.push('Oplossing bij een verlopen of ongeldig token: open de workspace, Koppelingen, en klik bij die klant op Koppelen.');
-  const text = 'Hallo,\n\nBij het automatisch verlengen van de Meta-koppelingen ging iets mis.\n\n' + lines.join('\n') + '\n\nMarketing Studio';
+  const text = 'Hallo,\n\n' + (failures.length || expiring.length ? 'Bij het automatisch verlengen van de Meta-koppelingen is actie nodig.' : 'Bij het automatisch verlengen van de Meta-koppelingen is iets automatisch opgelost.') + '\n\n' + lines.join('\n') + '\n\nMarketing Studio';
   const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px">' +
     text.split('\n').map((l) => l ? '<div>' + mailEsc(l) + '</div>' : '<div style="height:10px"></div>').join('') + '</div>';
   const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
-  return _mktMailer({ ...(fromAddr ? { from: `"Marketing Studio" <${fromAddr}>` } : {}), to: mktSupportEmail(), subject: 'Meta-koppelingen: actie nodig', text, html });
+  return _mktMailer({ ...(fromAddr ? { from: `"Marketing Studio" <${fromAddr}>` } : {}), to: mktSupportEmail(), subject: (failures.length || expiring.length) ? 'Meta-koppelingen: actie nodig' : 'Meta-koppelingen: automatisch opgelost', text, html });
+}
+
+// ---- Dood klant-token automatisch vervangen door de werkplek-login (december 2026) ----
+// Een klant met een eigen token gebruikt dat altijd, ook als het verlopen of ongeldig is. Opnieuw
+// inloggen ("Koppel met Facebook") ververst alleen het werkplek-token, dus de klant bleef stuk (Fleur:
+// FemPower en Fleurs Marketing Agency). De cron haalt een eigen token alleen weg als (1) Meta het
+// token afwijst als verlopen of ongeldig (code 190), (2) het werkplek-token werkt, en (3) het
+// werkplek-token toegang heeft tot elke pagina, Instagram-account en advertentieaccount die bij de
+// klant is ingevuld. Anders blijft alles staan en komt het in de mail. Uit: MKT_TOKEN_AUTO_SWITCH=0.
+function tokenAutoSwitchOn() { return process.env.MKT_TOKEN_AUTO_SWITCH !== '0'; }
+function metaTokenDeadError(msg) { return /\(code 190\b/.test(String(msg || '')); }
+async function switchDeadClientToWorkspace(row) {
+  const ws = await withReadConnection(async (c) => (await c.query(
+    'SELECT meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [row.workspace_id]
+  )).rows[0]);
+  const wsTok = ws ? decryptSecret(ws.meta_access_token) : null;
+  if (!wsTok) return { ok: false, reason: 'de werkplek heeft geen Facebook-login' };
+  try { await graphGet('me', { fields: 'id', access_token: wsTok }); }
+  catch (e) { return { ok: false, reason: 'de werkplek-login werkt ook niet (' + ((e && e.message) || 'fout') + ')' }; }
+  const checks = [];
+  // Pagina en Instagram: ze moeten in de lijst staan van pagina's die deze login echt beheert
+  // (me/accounts). Alleen het ID opvragen zegt niets: een pagina is openbaar en dat lukt met elk token.
+  if (row.meta_page_id || row.meta_ig_user_id) {
+    let pages;
+    try { pages = (await graphGetAll('me/accounts', { fields: 'id,instagram_business_account{id},connected_instagram_account{id}', access_token: wsTok })).data || []; }
+    catch (e) { return { ok: false, reason: 'de pagina\'s van de werkplek-login zijn niet op te vragen (' + ((e && e.message) || 'fout') + ')' }; }
+    const pageIds = new Set(pages.map((p) => String(p.id)));
+    const igIds = new Set();
+    pages.forEach((p) => {
+      if (p.instagram_business_account && p.instagram_business_account.id) igIds.add(String(p.instagram_business_account.id));
+      if (p.connected_instagram_account && p.connected_instagram_account.id) igIds.add(String(p.connected_instagram_account.id));
+    });
+    if (row.meta_page_id) {
+      if (!pageIds.has(String(row.meta_page_id))) return { ok: false, reason: 'de werkplek-login beheert pagina ' + row.meta_page_id + ' niet' };
+      checks.push('pagina ' + row.meta_page_id);
+    }
+    if (row.meta_ig_user_id) {
+      if (!igIds.has(String(row.meta_ig_user_id))) return { ok: false, reason: 'de werkplek-login heeft geen toegang tot Instagram ' + row.meta_ig_user_id };
+      checks.push('Instagram ' + row.meta_ig_user_id);
+    }
+  }
+  // Advertentieaccount: opvragen lukt alleen met echte toegang.
+  const act = row.meta_ad_account_id ? normalizeAdAccount(row.meta_ad_account_id) : '';
+  if (act) {
+    try { await graphGet(act, { fields: 'id,account_status', access_token: wsTok }); }
+    catch (e) { return { ok: false, reason: 'de werkplek-login heeft geen toegang tot advertentieaccount ' + act + ' (' + ((e && e.message) || 'fout') + ')' }; }
+    checks.push('advertentieaccount ' + act);
+  }
+  // Alleen wegnemen als het token intussen niet veranderd is (bijv. net opnieuw gekoppeld).
+  const n = await withWriteConnection(async (c) => {
+    try {
+      return (await c.query('UPDATE marketing.client_integrations SET meta_access_token=NULL, meta_token_expires_at=NULL WHERE client_id=$1 AND workspace_id=$2 AND meta_access_token=$3', [row.client_id, row.workspace_id, row.meta_access_token])).rowCount;
+    } catch (_) {
+      return (await c.query('UPDATE marketing.client_integrations SET meta_access_token=NULL WHERE client_id=$1 AND workspace_id=$2 AND meta_access_token=$3', [row.client_id, row.workspace_id, row.meta_access_token])).rowCount;
+    }
+  });
+  return n ? { ok: true, checked: checks } : { ok: false, reason: 'het token is intussen gewijzigd; niets aangepast' };
 }
 
 // Automatische token-verversing (EasyCron). Roep periodiek aan, bijv. wekelijks:
@@ -4602,7 +4664,7 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
       "SELECT wi.workspace_id, wi.meta_app_id, wi.meta_app_secret, wi.meta_access_token, w.name AS ws_name FROM marketing.workspace_integrations wi LEFT JOIN marketing.workspaces w ON w.id = wi.workspace_id WHERE wi.meta_access_token IS NOT NULL AND wi.meta_access_token <> ''"
     )).rows).catch(() => []);
     const clRows = await withReadConnection(async (c) => (await c.query(
-      "SELECT ci.workspace_id, ci.client_id, ci.meta_app_id, ci.meta_app_secret, ci.meta_access_token, c.name AS client_name FROM marketing.client_integrations ci LEFT JOIN marketing.clients c ON c.id = ci.client_id AND c.workspace_id = ci.workspace_id WHERE ci.meta_access_token IS NOT NULL AND ci.meta_access_token <> ''"
+      "SELECT ci.*, c.name AS client_name FROM marketing.client_integrations ci LEFT JOIN marketing.clients c ON c.id = ci.client_id AND c.workspace_id = ci.workspace_id WHERE ci.meta_access_token IS NOT NULL AND ci.meta_access_token <> ''"
     )).rows).catch(() => []);
 
     // App ID/Secret per werkplek, zodat een klant zonder eigen app-gegevens
@@ -4614,7 +4676,7 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
       )).rows)).forEach((w) => { wsCreds[w.workspace_id] = { appId: w.meta_app_id || null, appSecret: decryptSecret(w.meta_app_secret) || null }; });
     } catch (_) { /* geen werkplek-app-gegevens: valt terug op env */ }
 
-    const out = { success: true, checked: 0, refreshed: 0, skipped: 0, failed: 0, errors: [] };
+    const out = { success: true, checked: 0, refreshed: 0, skipped: 0, failed: 0, switched: 0, errors: [], switched_to_workspace: [] };
 
     const refreshOne = async (kind, row) => {
       out.checked += 1;
@@ -4643,7 +4705,25 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
           }
         });
         out.refreshed += 1;
-      } catch (e) { out.failed += 1; out.errors.push(label + ': ' + (e && e.message ? e.message : 'fout')); }
+      } catch (e) {
+        const msg = (e && e.message) ? e.message : 'fout';
+        if (kind === 'client' && tokenAutoSwitchOn() && metaTokenDeadError(msg)) {
+          try {
+            const sw = await switchDeadClientToWorkspace(row);
+            if (sw.ok) {
+              out.switched += 1;
+              out.switched_to_workspace.push(label + ': eigen token was ongeldig, gebruikt nu de werkplek-login' + (sw.checked.length ? ' (gecontroleerd: ' + sw.checked.join(', ') + ')' : ''));
+              return;
+            }
+            out.failed += 1; out.errors.push(label + ': ' + msg + ' [niet overgezet naar de werkplek-login: ' + sw.reason + ']');
+            return;
+          } catch (e2) {
+            out.failed += 1; out.errors.push(label + ': ' + msg + ' [overzetten mislukt: ' + ((e2 && e2.message) || 'fout') + ']');
+            return;
+          }
+        }
+        out.failed += 1; out.errors.push(label + ': ' + msg);
+      }
     };
 
     for (const row of wsRows) await refreshOne('ws', row);
@@ -4692,8 +4772,8 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
             return a.concat(b);
           });
         } catch (_) { expiring = []; /* kolom meta_token_expires_at ontbreekt: alleen de fouten mailen */ }
-        if (allErrors.length || expiring.length) {
-          sendTokenAlertMail(allErrors, expiring).catch((e) => console.warn('[meta-token-refresh] mail mislukt:', e && e.message));
+        if (allErrors.length || expiring.length || out.switched_to_workspace.length) {
+          sendTokenAlertMail(allErrors, expiring, out.switched_to_workspace).catch((e) => console.warn('[meta-token-refresh] mail mislukt:', e && e.message));
           out.mail = true;
         }
       } catch (e) { console.warn('[meta-token-refresh] mailcontrole mislukt:', e && e.message); }
