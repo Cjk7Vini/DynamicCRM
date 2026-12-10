@@ -44,6 +44,7 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
   4. De persoon accepteert op developers.facebook.com/requests.
 - Instagram-testers (Instagram-login) zijn een aparte rol. Accepteren gaat op instagram.com in de browser (niet in de app): Instellingen, Apps en websites, Testeruitnodigingen. Het account moet een zakelijk of creator-account zijn.
 - Na de app review: controleren dat alle klanten via de Facebook-route lopen, het delen via het bedrijfsportfolio of een partnertoewijzing werkt, en tokens automatisch worden ververst (`/api/mkt/cron/refresh-meta-tokens`).
+- Tokens verlengen: EasyCron roept elke 10 dagen `/api/mkt/cron/refresh-meta-tokens?cron_secret=...` aan. Verlengen gaat via `metaExchangeToken` (alle bekende apps: klant, werkplek, `META_LOGIN_APP_ID`, `META_APP_ID`; een token kan alleen door de eigen app verlengd worden), de vervaldatum komt van Meta (`debug_token`), en bij fouten of verloop binnen 14 dagen gaat er een mail naar support (`MKT_TOKEN_MAIL=0` = uit). EasyCron meldt altijd "Succeeded": kijk naar `failed` in de uitvoer. Oude werking: `MKT_TOKEN_REFRESH_OLD=1`. Zie KENNISBANK.md, Tokens en verlopen.
 
 ### Publiceren
 - Publiceren naar Instagram ("Nu publiceren", carrousel en de planner) gebruikt dezelfde routekeuze als de rapportage (`igPublishRoute`, op basis van `pickIgRoute`): Facebook-route met `instagram_content_publish`, of bij alleen "Koppel via Instagram" graph.instagram.com met `instagram_business_content_publish`.

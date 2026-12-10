@@ -30,6 +30,10 @@ Blijvende kennis uit opgeloste problemen: wat de oorzaak was, hoe het is opgelos
 
 ### Tokens en verlopen
 - Bij het koppelen wordt het korte Facebook-token omgeruild voor een token van ongeveer 60 dagen; de cron `/api/mkt/cron/refresh-meta-tokens` verlengt het automatisch (met dezelfde rechten).
+- Een token kan alleen worden verlengd door de Meta-app die het gemaakt heeft. Tot december 2026 verlengde de cron alleen met de app van klant of werkplek of `META_APP_ID`. Tokens van een andere app faalden bij elke run ("The access token does not belong to application ...", code 1) en verliepen na 60 dagen, terwijl EasyCron "Succeeded" meldde (de link antwoordt altijd met 200). Zo verliepen o.a. Fleurs Marketing Agency (30 november) en FemPower. Herkennen: in de uitvoer van de cron (EasyCron, View Output) staat `failed` groter dan 0 met deze melding. Oplossing: `metaExchangeToken` probeert alle bekende apps (klant, werkplek, `META_LOGIN_APP_ID`, `META_APP_ID`); past geen enkele, dan zegt de fout bij welke app het token hoort (`metaTokenOwnerApp`, bijv. de Graph API Explorer bij een met de hand geplakt token). Zo'n token is niet te verlengen: opnieuw koppelen met "Koppel met Facebook".
+- "The session is invalid because the user logged out" (code 190, subcode 467): de persoon is bij Facebook uitgelogd of heeft het wachtwoord veranderd. Alleen opnieuw koppelen helpt.
+- Na het verlengen wordt de echte vervaldatum bij Meta opgevraagd (`debug_token`); vroeger werd 60 dagen aangenomen, waardoor "nog 60 dagen" kon staan bij een token dat niet echt verlengd was.
+- Na elke cron-run gaat er een mail naar support als verlengen mislukte of een koppeling binnen 14 dagen verloopt (`sendTokenAlertMail`). Uit: `MKT_TOKEN_MAIL=0`. Oude werking van het verlengen: `MKT_TOKEN_REFRESH_OLD=1`.
 - Een token dat nooit is omgeruild, verloopt binnen uren of dagen. Oplossing: opnieuw koppelen.
 
 ### Testers zolang de app in ontwikkelmodus staat
