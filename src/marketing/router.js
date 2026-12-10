@@ -4560,6 +4560,19 @@ async function metaTokenOwnerApp(token) {
     return String(data.app_id) + (data.application ? ' "' + String(data.application).slice(0, 60) + '"' : '');
   } catch (_) { return null; }
 }
+// De cron draait vaak (elke 6 uur), de mail hoogstens één keer per dag (Amsterdamse dag), tenzij er
+// iets nieuws is: een klant die er nog niet in stond, of een klant die automatisch is overgezet.
+// Onthouden in het geheugen van de server; na een herstart kan er die dag één extra mail komen.
+// Elke run mailen (oude werking): MKT_TOKEN_MAIL_DAILY=0.
+let _tokenMailDay = null; let _tokenMailKeys = new Set();
+function amsterdamDay() { return new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Amsterdam' }); }
+function tokenMailKey(kind, line) { return kind + ':' + String(line || '').split(': ')[0]; }
+function tokenMailDue(keys) {
+  if (process.env.MKT_TOKEN_MAIL_DAILY === '0') return true;
+  if (_tokenMailDay !== amsterdamDay()) return true;
+  return keys.some((k) => k.startsWith('switched:') || !_tokenMailKeys.has(k));
+}
+function tokenMailSent(keys) { _tokenMailDay = amsterdamDay(); _tokenMailKeys = new Set(keys); }
 // Mail naar support na de cron als verlengen mislukte of een koppeling binnen 14 dagen verloopt.
 function tokenMailOn() { return process.env.MKT_TOKEN_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS); }
 async function sendTokenAlertMail(failures, expiring, switched) {
@@ -4773,8 +4786,18 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
           });
         } catch (_) { expiring = []; /* kolom meta_token_expires_at ontbreekt: alleen de fouten mailen */ }
         if (allErrors.length || expiring.length || out.switched_to_workspace.length) {
-          sendTokenAlertMail(allErrors, expiring, out.switched_to_workspace).catch((e) => console.warn('[meta-token-refresh] mail mislukt:', e && e.message));
-          out.mail = true;
+          const keys = [
+            ...allErrors.map((l) => tokenMailKey('error', l)),
+            ...expiring.map((x) => tokenMailKey('expiring', x.label)),
+            ...out.switched_to_workspace.map((l) => tokenMailKey('switched', l)),
+          ];
+          if (tokenMailDue(keys)) {
+            tokenMailSent(keys);
+            sendTokenAlertMail(allErrors, expiring, out.switched_to_workspace).catch((e) => console.warn('[meta-token-refresh] mail mislukt:', e && e.message));
+            out.mail = true;
+          } else {
+            out.mail = false; out.mail_note = 'vandaag al gemaild, niets nieuws';
+          }
         }
       } catch (e) { console.warn('[meta-token-refresh] mailcontrole mislukt:', e && e.message); }
     }
