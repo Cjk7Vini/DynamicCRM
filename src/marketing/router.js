@@ -4217,14 +4217,12 @@ router.post('/api/mkt/workspace/meta/extend-token', requireMkt, async (req, res)
       'SELECT meta_app_id, meta_app_secret, meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [wsId]
     )).rows[0]);
     if (!wi) return res.status(400).json({ error: 'Geen workspace-koppeling ingesteld' });
-    const appId = wi.meta_app_id || process.env.META_APP_ID || null;
-    const appSecret = decryptSecret(wi.meta_app_secret) || process.env.META_APP_SECRET || null;
     const shortTok = decryptSecret(wi.meta_access_token);
-    if (!appId || !appSecret) return res.status(400).json({ error: 'Vul App ID en App Secret in (of centraal via env)' });
+    const wsCands = [{ appId: wi.meta_app_id, appSecret: decryptSecret(wi.meta_app_secret) }, ...envMetaApps()];
+    if (!metaAppCandidates(wsCands).length) return res.status(400).json({ error: 'Vul App ID en App Secret in (of centraal via env)' });
     if (!shortTok) return res.status(400).json({ error: 'Er is nog geen access token ingevuld om te verlengen' });
-    const r = await graphGet('oauth/access_token', { grant_type: 'fb_exchange_token', client_id: appId, client_secret: appSecret, fb_exchange_token: shortTok });
-    if (!r.access_token) return res.status(400).json({ error: 'Meta gaf geen langlevend token terug' });
-    const expSecsWs = r.expires_in ? Number(r.expires_in) : 60 * 24 * 3600;
+    const r = await metaExchangeToken(shortTok, wsCands);
+    const expSecsWs = r.expSecs;
     await withWriteConnection(async (c) => {
       await c.query('ALTER TABLE marketing.workspace_integrations ADD COLUMN IF NOT EXISTS meta_token_expires_at TIMESTAMPTZ').catch(() => {});
       try {
@@ -4236,7 +4234,7 @@ router.post('/api/mkt/workspace/meta/extend-token', requireMkt, async (req, res)
         await c.query('UPDATE marketing.workspace_integrations SET meta_access_token=$1, updated_at=now() WHERE workspace_id=$2', [encryptSecret(r.access_token), wsId]);
       }
     });
-    res.json({ success: true, days: r.expires_in ? Math.round(r.expires_in / 86400) : 60 });
+    res.json({ success: true, days: Math.round(expSecsWs / 86400) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -4491,6 +4489,100 @@ router.get('/api/mkt/meta/ig/callback', requireMkt, async (req, res) => {
   } catch (e) { return page(false, 'Er ging iets mis: ' + (e && e.message ? e.message : 'onbekende fout')); }
 });
 
+// ---- Meta-tokens verlengen met de juiste app (december 2026) ----
+// Een token kan alleen worden verlengd door de Meta-app die het gemaakt heeft. "Koppel met Facebook"
+// maakt tokens met META_LOGIN_APP_ID, de cron verlengde met de app van klant of werkplek of
+// META_APP_ID. Daardoor faalde elke verlenging ("does not belong to application", code 1) en
+// verliepen koppelingen na 60 dagen. Nu: alle bekende apps proberen tot de juiste, en daarna de
+// echte vervaldatum bij Meta opvragen (debug_token) in plaats van 60 dagen aan te nemen.
+// Oude werking (alleen de eerste app, 60 dagen aannemen): MKT_TOKEN_REFRESH_OLD=1.
+function metaTokenRefreshOldOn() { return process.env.MKT_TOKEN_REFRESH_OLD === '1'; }
+function envMetaApps() {
+  return [
+    { appId: process.env.META_LOGIN_APP_ID, appSecret: process.env.META_LOGIN_APP_SECRET },
+    { appId: process.env.META_APP_ID, appSecret: process.env.META_APP_SECRET },
+  ];
+}
+function metaAppCandidates(list) {
+  const seen = new Set(); const out = [];
+  for (const c of list || []) {
+    if (!c || !c.appId || !c.appSecret) continue;
+    const k = String(c.appId).trim();
+    if (!k || seen.has(k)) continue;
+    seen.add(k); out.push({ appId: k, appSecret: c.appSecret });
+  }
+  return out;
+}
+// Echte resterende geldigheid in seconden volgens Meta. Verloopt het token niet (expires_at 0),
+// dan 10 jaar. Lukt de vraag niet, dan wat Meta bij het omruilen gaf, anders 60 dagen (oude werking).
+async function metaTokenExpirySecs(tok, app, expiresIn) {
+  if (!metaTokenRefreshOldOn()) {
+    try {
+      const d = await graphGet('debug_token', { input_token: tok, access_token: app.appId + '|' + app.appSecret });
+      const data = (d && d.data) || {};
+      if (data.is_valid) {
+        const exp = Number(data.expires_at);
+        if (exp > 0) { const secs = Math.round(exp - Date.now() / 1000); if (secs > 0) return secs; }
+        else if (exp === 0) return 3650 * 24 * 3600;
+      }
+    } catch (_) { /* geen antwoord: terugval hieronder */ }
+  }
+  return expiresIn ? Number(expiresIn) : 60 * 24 * 3600;
+}
+async function metaExchangeToken(token, candidates) {
+  let apps = metaAppCandidates(candidates);
+  if (!apps.length) throw new Error('App ID of App Secret ontbreekt');
+  if (metaTokenRefreshOldOn()) apps = apps.slice(0, 1);
+  let lastErr = null;
+  for (const app of apps) {
+    try {
+      const r = await graphGet('oauth/access_token', { grant_type: 'fb_exchange_token', client_id: app.appId, client_secret: app.appSecret, fb_exchange_token: token });
+      if (!r || !r.access_token) throw new Error('geen nieuw token ontvangen');
+      const expSecs = await metaTokenExpirySecs(r.access_token, app, r.expires_in);
+      return { access_token: r.access_token, expSecs, appId: app.appId };
+    } catch (e) {
+      lastErr = e;
+      // Alleen bij "hoort bij een andere app" de volgende app proberen; elke andere fout is echt.
+      if (!/does not belong to application/i.test(String((e && e.message) || ''))) throw e;
+    }
+  }
+  // Geen enkele bekende app past: zoek op bij welke app het token hoort (alleen lezen), zodat
+  // de foutmelding zegt waar het token vandaan komt (bijv. de Graph API Explorer).
+  const owner = await metaTokenOwnerApp(token);
+  if (lastErr && owner) lastErr = new Error(lastErr.message + ' [token hoort bij app ' + owner + ']');
+  throw lastErr || new Error('Geen passende Meta-app gevonden voor dit token');
+}
+async function metaTokenOwnerApp(token) {
+  try {
+    const d = await graphGet('debug_token', { input_token: token, access_token: token });
+    const data = (d && d.data) || {};
+    if (!data.app_id) return null;
+    return String(data.app_id) + (data.application ? ' "' + String(data.application).slice(0, 60) + '"' : '');
+  } catch (_) { return null; }
+}
+// Mail naar support na de cron als verlengen mislukte of een koppeling binnen 14 dagen verloopt.
+function tokenMailOn() { return process.env.MKT_TOKEN_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS); }
+async function sendTokenAlertMail(failures, expiring) {
+  const fmt = (d) => d ? new Date(d).toLocaleDateString('nl-NL', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric' }) : '';
+  const lines = [];
+  if (failures.length) {
+    lines.push('Verlengen mislukt:');
+    failures.forEach((f) => lines.push('- ' + f));
+    lines.push('');
+  }
+  if (expiring.length) {
+    lines.push('Verloopt binnen 14 dagen of is al verlopen:');
+    expiring.forEach((x) => lines.push('- ' + x.label + ': ' + (new Date(x.exp) < new Date() ? 'verlopen op ' : 'verloopt op ') + fmt(x.exp)));
+    lines.push('');
+  }
+  lines.push('Oplossing bij een verlopen of ongeldig token: open de workspace, Koppelingen, en klik bij die klant op Koppelen.');
+  const text = 'Hallo,\n\nBij het automatisch verlengen van de Meta-koppelingen ging iets mis.\n\n' + lines.join('\n') + '\n\nMarketing Studio';
+  const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px">' +
+    text.split('\n').map((l) => l ? '<div>' + mailEsc(l) + '</div>' : '<div style="height:10px"></div>').join('') + '</div>';
+  const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
+  return _mktMailer({ ...(fromAddr ? { from: `"Marketing Studio" <${fromAddr}>` } : {}), to: mktSupportEmail(), subject: 'Meta-koppelingen: actie nodig', text, html });
+}
+
 // Automatische token-verversing (EasyCron). Roep periodiek aan, bijv. wekelijks:
 //   https://<domein>/api/mkt/cron/refresh-meta-tokens?cron_secret=XXX
 // Ververst de langlevende Meta-tokens (werkplek + klant) ruim vóór de 60-dagen-
@@ -4507,10 +4599,10 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
     const envSecret = process.env.META_APP_SECRET || null;
 
     const wsRows = await withReadConnection(async (c) => (await c.query(
-      "SELECT workspace_id, meta_app_id, meta_app_secret, meta_access_token FROM marketing.workspace_integrations WHERE meta_access_token IS NOT NULL AND meta_access_token <> ''"
+      "SELECT wi.workspace_id, wi.meta_app_id, wi.meta_app_secret, wi.meta_access_token, w.name AS ws_name FROM marketing.workspace_integrations wi LEFT JOIN marketing.workspaces w ON w.id = wi.workspace_id WHERE wi.meta_access_token IS NOT NULL AND wi.meta_access_token <> ''"
     )).rows).catch(() => []);
     const clRows = await withReadConnection(async (c) => (await c.query(
-      "SELECT workspace_id, client_id, meta_app_id, meta_app_secret, meta_access_token FROM marketing.client_integrations WHERE meta_access_token IS NOT NULL AND meta_access_token <> ''"
+      "SELECT ci.workspace_id, ci.client_id, ci.meta_app_id, ci.meta_app_secret, ci.meta_access_token, c.name AS client_name FROM marketing.client_integrations ci LEFT JOIN marketing.clients c ON c.id = ci.client_id AND c.workspace_id = ci.workspace_id WHERE ci.meta_access_token IS NOT NULL AND ci.meta_access_token <> ''"
     )).rows).catch(() => []);
 
     // App ID/Secret per werkplek, zodat een klant zonder eigen app-gegevens
@@ -4530,15 +4622,17 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
       const appId = row.meta_app_id || (kind === 'client' ? wc.appId : null) || envAppId;
       const appSecret = decryptSecret(row.meta_app_secret) || (kind === 'client' ? wc.appSecret : null) || envSecret;
       const token = decryptSecret(row.meta_access_token);
-      const label = kind === 'ws' ? ('werkplek ' + row.workspace_id) : ('klant ' + row.client_id);
+      const label = kind === 'ws' ? ('werkplek ' + row.workspace_id + (row.ws_name ? ' (' + row.ws_name + ')' : '')) : ('klant ' + row.client_id + (row.client_name ? ' (' + row.client_name + ')' : ''));
       // Geen bruikbaar eigen token: deze koppeling gebruikt de werkplek-token
       // (die apart wordt ververst). Overslaan, geen fout.
       if (!token) { out.skipped += 1; return; }
-      if (!appId || !appSecret) { out.failed += 1; out.errors.push(label + ': App ID of App Secret ontbreekt'); return; }
+      const cands = [{ appId, appSecret }];
+      if (kind === 'client') cands.push({ appId: wc.appId, appSecret: wc.appSecret });
+      envMetaApps().forEach((x) => cands.push(x));
+      if (!metaAppCandidates(cands).length) { out.failed += 1; out.errors.push(label + ': App ID of App Secret ontbreekt'); return; }
       try {
-        const r = await graphGet('oauth/access_token', { grant_type: 'fb_exchange_token', client_id: appId, client_secret: appSecret, fb_exchange_token: token });
-        if (!r || !r.access_token) { out.failed += 1; out.errors.push(label + ': geen nieuw token ontvangen'); return; }
-        const expSecs = r.expires_in ? Number(r.expires_in) : 60 * 24 * 3600;
+        const r = await metaExchangeToken(token, cands);
+        const expSecs = r.expSecs;
         await withWriteConnection(async (c) => {
           if (kind === 'ws') {
             try { await c.query("UPDATE marketing.workspace_integrations SET meta_access_token=$1, meta_token_expires_at=now()+($2||' seconds')::interval, updated_at=now() WHERE workspace_id=$3", [encryptSecret(r.access_token), String(expSecs), row.workspace_id]); }
@@ -4576,8 +4670,34 @@ router.get('/api/mkt/cron/refresh-meta-tokens', async (req, res) => {
         } catch (e) { out.failed += 1; out.errors.push('ig klant ' + row.client_id + ': ' + (e && e.message ? e.message : 'fout')); }
       }
     } catch (_) { /* kolom ontbreekt of geen IG-koppelingen: overslaan */ }
+    const allErrors = out.errors.slice();
     out.errors = out.errors.slice(0, 20);
     console.log('[meta-token-refresh]', JSON.stringify({ checked: out.checked, refreshed: out.refreshed, failed: out.failed }));
+    // Mail naar support bij mislukte verlengingen of koppelingen die (bijna) verlopen zijn.
+    if (tokenMailOn()) {
+      try {
+        let expiring = [];
+        try {
+          expiring = await withReadConnection(async (c) => {
+            const a = (await c.query(
+              `SELECT 'werkplek ' || wi.workspace_id || COALESCE(' (' || w.name || ')', '') AS label, wi.meta_token_expires_at AS exp
+                 FROM marketing.workspace_integrations wi LEFT JOIN marketing.workspaces w ON w.id = wi.workspace_id
+                WHERE wi.meta_access_token IS NOT NULL AND wi.meta_access_token <> '' AND wi.meta_token_expires_at < now() + interval '14 days'`
+            )).rows;
+            const b = (await c.query(
+              `SELECT 'klant ' || ci.client_id || COALESCE(' (' || cl.name || ')', '') AS label, ci.meta_token_expires_at AS exp
+                 FROM marketing.client_integrations ci LEFT JOIN marketing.clients cl ON cl.id = ci.client_id AND cl.workspace_id = ci.workspace_id
+                WHERE ci.meta_access_token IS NOT NULL AND ci.meta_access_token <> '' AND ci.meta_token_expires_at < now() + interval '14 days'`
+            )).rows;
+            return a.concat(b);
+          });
+        } catch (_) { expiring = []; /* kolom meta_token_expires_at ontbreekt: alleen de fouten mailen */ }
+        if (allErrors.length || expiring.length) {
+          sendTokenAlertMail(allErrors, expiring).catch((e) => console.warn('[meta-token-refresh] mail mislukt:', e && e.message));
+          out.mail = true;
+        }
+      } catch (e) { console.warn('[meta-token-refresh] mailcontrole mislukt:', e && e.message); }
+    }
     res.json(out);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -9899,14 +10019,12 @@ router.post('/api/mkt/clients/:clientId/meta/extend-token', requireMkt, async (r
     const appId = creds.appId || null;
     const appSecret = creds.appSecret || null;
     const shortTok = creds.token || null;
-    if (!appId || !appSecret) return res.status(400).json({ error: 'Vul Meta App ID en App Secret in bij de Werkplek-koppeling (eenmalig voor je hele workspace), of per klant bij Koppelingen.' });
+    const clCands = [{ appId, appSecret }, ...envMetaApps()];
+    if (!metaAppCandidates(clCands).length) return res.status(400).json({ error: 'Vul Meta App ID en App Secret in bij de Werkplek-koppeling (eenmalig voor je hele workspace), of per klant bij Koppelingen.' });
     if (!shortTok) return res.status(400).json({ error: 'Er is nog geen access token ingevuld om te verlengen' });
 
-    const r = await graphGet('oauth/access_token', {
-      grant_type: 'fb_exchange_token', client_id: appId, client_secret: appSecret, fb_exchange_token: shortTok,
-    });
-    if (!r.access_token) return res.status(400).json({ error: 'Meta gaf geen langlevend token terug' });
-    const expSecs = r.expires_in ? Number(r.expires_in) : 60 * 24 * 3600;
+    const r = await metaExchangeToken(shortTok, clCands);
+    const expSecs = r.expSecs;
     await withWriteConnection(async (c) => {
       await c.query('ALTER TABLE marketing.client_integrations ADD COLUMN IF NOT EXISTS meta_token_expires_at TIMESTAMPTZ').catch(() => {});
       try {
@@ -9918,7 +10036,7 @@ router.post('/api/mkt/clients/:clientId/meta/extend-token', requireMkt, async (r
         await c.query('UPDATE marketing.client_integrations SET meta_access_token=$1, updated_at=now() WHERE client_id=$2 AND workspace_id=$3', [encryptSecret(r.access_token), okClient, wsId]);
       }
     });
-    const days = r.expires_in ? Math.round(r.expires_in / 86400) : 60;
+    const days = Math.round(expSecs / 86400);
     res.json({ success: true, days });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
