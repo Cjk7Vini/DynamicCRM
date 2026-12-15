@@ -6242,6 +6242,21 @@ async function boardQuickAdd(key,btn){
 }
 // Weeknummer (ISO 8601, zoals in de agenda) en de datum die bij een post hoort.
 function isoWeekNr(d){var t=new Date(d.getFullYear(),d.getMonth(),d.getDate());var dag=(t.getDay()+6)%7;t.setDate(t.getDate()-dag+3);var j=new Date(t.getFullYear(),0,4);return 1+Math.round(((t-j)/864e5-3+((j.getDay()+6)%7))/7);}
+// Past een datum bij de periode in de naam van een kolom? Kolom met een weeknummer ("WEEK 4 ..."):
+// dezelfde ISO-week. Kolom met een maand ("Februari"): dezelfde maand. Kolom zonder periode: altijd.
+// Een datum ouder dan een half jaar past nooit in een kolom met een periode (die is dan hergebruikt).
+var NL_MONTHS=['januari','februari','maart','april','mei','juni','juli','augustus','september','oktober','november','december'];
+function colPeriodFits(label,d){
+  var l=String(label||'');
+  var wk=/\bweek\s*0?(\d{1,2})\b/i.exec(l);
+  var mi=-1; for(var i=0;i<NL_MONTHS.length;i++){if(new RegExp('\\b'+NL_MONTHS[i]+'\\b','i').test(l)){mi=i;break;}}
+  if(!wk&&mi<0)return true;
+  if(!d)return false;
+  if(Date.now()-d.getTime()>183*864e5)return false;
+  if(wk)return isoWeekNr(d)===+wk[1];
+  var m=Number(new Intl.DateTimeFormat('en-US',{timeZone:'Europe/Amsterdam',month:'numeric'}).format(d))-1;
+  return m===mi;
+}
 function postWeekDate(p){var v=p.scheduled_at||p.published_at||p.ig_published_at||p.fb_published_at;if(!v)return null;var d=new Date(v);return isNaN(d.getTime())?null:d;}
 // Kolomkleur als lichte tint over de hele kolom (#RRGGBB, anders de standaard).
 function colTint(hex,a,fallback){var m=/^#([0-9a-fA-F]{6})$/.exec(String(hex||''));if(!m)return fallback;var n=parseInt(m[1],16);return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')';}
@@ -6266,7 +6281,10 @@ function renderBoard(posts){
   var pubWeekKey={};
   // Geplaatste post in de kolom waar hij stond (board_col, migratie 040), met het label "Gepost".
   var _colKeys={}; cols.forEach(function(c){_colKeys[c.key]=true;});
-  if(POSTED_IN_PLACE)shown.forEach(function(p){if(p.status==='published'&&p.board_col&&_colKeys[p.board_col])pubWeekKey[p.id]=p.board_col;});
+  // Alleen als de kolom nog over dezelfde periode gaat: kolommen worden per periode hergebruikt
+  // (bijv. "Week 48" later hernoemd naar "WEEK 4 (25 jan t/m 31 jan)").
+  var _colLbl={}; cols.forEach(function(c){_colLbl[c.key]=c.label;});
+  if(POSTED_IN_PLACE)shown.forEach(function(p){if(p.status==='published'&&p.board_col&&_colKeys[p.board_col]&&colPeriodFits(_colLbl[p.board_col],postWeekDate(p)))pubWeekKey[p.id]=p.board_col;});
   shown.forEach(function(p){if(p.status!=='published'||pubWeekKey[p.id])return;var d=postWeekDate(p);if(!d)return;if(Date.now()-d.getTime()>183*864e5)return;var k=weekCols[isoWeekNr(d)];if(k)pubWeekKey[p.id]=k;});
   var restPub=shown.some(function(p){return p.status==='published'&&!pubWeekKey[p.id];});
   if(!pubCol&&restPub){pubCol={id:null,key:'published',label:'Gepost',color:'#16a34a',virtual:true};cols=cols.concat([pubCol]);}
