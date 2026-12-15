@@ -2125,9 +2125,12 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
     if (b.status !== undefined && await isValidPostStatus(wsId, b.status, postClient)) {
       if (oldStatus === 'published' && postedInPlaceOn() && await postBoardColAvailable()) {
         // Een geplaatste post blijft geplaatst (status 'published', de planner pakt hem nooit opnieuw);
-        // verslepen verplaatst alleen de kaart (board_col). Naar 'published' = terug naar "Gepost".
-        movedPostedTo = b.status === 'published' ? null : b.status;
-        sets.push(`board_col=$${i++}`); vals.push(movedPostedTo);
+        // verslepen verplaatst alleen de kaart (board_col). Status 'published' meesturen (bijv. opslaan
+        // in het postvenster) verandert niets aan de plek van de kaart.
+        if (b.status !== 'published') {
+          movedPostedTo = b.status;
+          sets.push(`board_col=$${i++}`); vals.push(movedPostedTo);
+        }
       } else { sets.push(`status=$${i++}`); vals.push(b.status); }
     }
     if (b.post_type !== undefined && POST_TYPES.includes(b.post_type) && await postTypeAvailable()
@@ -2264,6 +2267,8 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
         }
       }
     }
+    // Geplaatste post met alleen status 'published' (opslaan of naar "Gepost" slepen): niets te doen.
+    if (!sets.length && oldStatus === 'published' && b.status === 'published') return res.json({ success: true, unchanged: true });
     if (!sets.length) return res.status(400).json({ error: 'Niets om bij te werken' });
     sets.push(`updated_at=now()`);
     vals.push(req.params.id, wsId);
