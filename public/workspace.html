@@ -5860,7 +5860,7 @@ function pfCoverPick(c){PF_COVER=c;var el=document.getElementById('pfCoverColor'
 function pfCoverPickCustom(){PF_COVER=document.getElementById('pfCoverColor').value;renderPfCover();}
 function pfCoverClear(){PF_COVER='';renderPfCover();}
 // ---- Kaart: personen, checklist en activiteit (Trello-achtig) ----
-var POST_EXTRAS=false, POST_ACTIVITY=false, PF_ASSIGNEES=[], PF_CHECKLIST=[];
+var POSTED_IN_PLACE=false, POST_EXTRAS=false, POST_ACTIVITY=false, PF_ASSIGNEES=[], PF_CHECKLIST=[];
 function renderPfAssignees(){
   var box=document.getElementById('pfAssignees'); if(!box)return;
   var _pfAll=MKT_MEMBERS.concat(clientMembersFor(CURRENT_CLIENT?CURRENT_CLIENT.id:null,PF_ASSIGNEES));
@@ -5995,10 +5995,12 @@ function kcardDrop(e,targetId,targetStatus){
 }
 // Verplaats kaart naar een kolom op een bepaalde plek (beforeId=null => onderaan).
 // Wijzigt zo nodig de kolom (status) en slaat de nieuwe volgorde op.
+// In welke kolom staat een kaart? Een geplaatste post met een bewaarde kolom staat daar.
+function postBoardKey(p){return (POSTED_IN_PLACE&&p.status==='published'&&p.board_col)?p.board_col:p.status;}
 async function moveCardTo(dragged,targetStatus,beforeId){
   var dp=_CONTENT_POSTS.filter(function(p){return String(p.id)===String(dragged);})[0]; if(!dp)return;
-  var statusChanged=(dp.status!==targetStatus);
-  var colItems=boardSort(_CONTENT_POSTS.filter(function(p){return p.status===targetStatus&&String(p.id)!==String(dragged);}));
+  var statusChanged=(postBoardKey(dp)!==targetStatus);
+  var colItems=boardSort(_CONTENT_POSTS.filter(function(p){return postBoardKey(p)===targetStatus&&String(p.id)!==String(dragged);}));
   var ids=colItems.map(function(p){return p.id;});
   var ti=-1; if(beforeId!=null){for(var k=0;k<ids.length;k++){if(String(ids[k])===String(beforeId)){ti=k;break;}}}
   if(ti<0)ids.push(dragged); else ids.splice(ti,0,dragged);
@@ -6014,7 +6016,7 @@ async function setPostStatus(id,status){
     else{showMsg('postsMsg',false,d.error||'Kon status niet wijzigen.');}
   }catch(e){showMsg('postsMsg',false,'Netwerkfout.');}
 }
-function boardCard(p,canManage){
+function boardCard(p,canManage,colKey){
   var _ts=postThumbSrc(p);
   var thumb=_ts?('<div style="position:relative"><img src="'+esc(_ts)+'" alt="" loading="lazy" style="width:100%;height:120px;object-fit:cover;border-radius:8px;margin-bottom:8px;display:block">'+carBadge(p)+'</div>'):(isCarPost(p)?'<div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:6px">'+multiLabel(p).toUpperCase()+' &middot; '+p.carousel_asset_ids.length+'</div>':'');
   var badge=approvalBadge(p.approval);
@@ -6027,7 +6029,7 @@ function boardCard(p,canManage){
     '</div>'):'';
   var chan='<span class="status '+esc(p.status)+'" style="font-size:10px">'+esc(POST_CHAN_LABEL[p.channel]||p.channel)+'</span>';
   var cover=(p.cover_color?('<div style="height:26px;background:'+esc(p.cover_color)+';margin:-10px -10px 10px -10px;border-top-left-radius:9px;border-top-right-radius:9px"></div>'):'');
-  return '<div class="kcard" draggable="'+(canManage?'true':'false')+'" ondragstart="kanbanDrag(event,'+p.id+')"'+(canManage?(' ondragover="kcardDragOver(event)" ondragleave="kcardDragLeave(event)" ondrop="kcardDrop(event,'+p.id+',\''+escJs(p.status)+'\')"'):'')+' '+(canManage?'onclick=\'openEditPost('+p.id+')\'':'')+' style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;'+(canManage?'cursor:pointer':'')+'">'+
+  return '<div class="kcard" draggable="'+(canManage?'true':'false')+'" ondragstart="kanbanDrag(event,'+p.id+')"'+(canManage?(' ondragover="kcardDragOver(event)" ondragleave="kcardDragLeave(event)" ondrop="kcardDrop(event,'+p.id+',\''+escJs(colKey!=null?colKey:postBoardKey(p))+'\')"'):'')+' '+(canManage?'onclick=\'openEditPost('+p.id+')\'':'')+' style="background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;'+(canManage?'cursor:pointer':'')+'">'+
     cover+thumb+'<div style="font-weight:600;font-size:13px;line-height:1.3">'+esc(p.title)+'</div>'+
     (p.body?('<div style="font-size:12px;color:var(--muted);margin-top:3px;max-height:46px;overflow:hidden">'+esc(p.body)+'</div>'):'')+
     labelChips(p.labels)+
@@ -6096,7 +6098,10 @@ function renderBoard(posts){
   // zodat hij blijft staan waar hij hoorde. Geen passende week: in Geplaatst / Gepost.
   var weekCols={}; cols.forEach(function(c){var m=/\bweek\s*0?(\d{1,2})\b/i.exec(String(c.label||''));if(m&&!weekCols[+m[1]])weekCols[+m[1]]=c.key;});
   var pubWeekKey={};
-  shown.forEach(function(p){if(p.status!=='published')return;var d=postWeekDate(p);if(!d)return;if(Date.now()-d.getTime()>183*864e5)return;var k=weekCols[isoWeekNr(d)];if(k)pubWeekKey[p.id]=k;});
+  // Geplaatste post in de kolom waar hij stond (board_col, migratie 040), met het label "Gepost".
+  var _colKeys={}; cols.forEach(function(c){_colKeys[c.key]=true;});
+  if(POSTED_IN_PLACE)shown.forEach(function(p){if(p.status==='published'&&p.board_col&&_colKeys[p.board_col])pubWeekKey[p.id]=p.board_col;});
+  shown.forEach(function(p){if(p.status!=='published'||pubWeekKey[p.id])return;var d=postWeekDate(p);if(!d)return;if(Date.now()-d.getTime()>183*864e5)return;var k=weekCols[isoWeekNr(d)];if(k)pubWeekKey[p.id]=k;});
   var restPub=shown.some(function(p){return p.status==='published'&&!pubWeekKey[p.id];});
   if(!pubCol&&restPub){pubCol={id:null,key:'published',label:'Gepost',color:'#16a34a',virtual:true};cols=cols.concat([pubCol]);}
   var keys={}; cols.forEach(function(c){keys[c.key]=true;});
@@ -6112,7 +6117,7 @@ function renderBoard(posts){
     });
     if(ci===0)items=orphans.concat(items);
     items=boardSort(items);
-    var cards=items.map(function(p){return boardCard(p,canManage);}).join('')||'<div style="font-size:12px;color:var(--muted);padding:6px 2px">Leeg</div>';
+    var cards=items.map(function(p){return boardCard(p,canManage,key);}).join('')||'<div style="font-size:12px;color:var(--muted);padding:6px 2px">Leeg</div>';
     var ctrls='';
     if(canEditCols){
       ctrls='<span style="display:inline-flex;gap:2px;margin-left:6px">'+
@@ -6247,7 +6252,7 @@ async function loadPosts(){
     var d=await r.json();
     if(!r.ok||!d.success){body.innerHTML='';showMsg('postsMsg',false,d.error||'Kon posts niet laden.');return;}
     _CONTENT_POSTS=d.posts||[];
-    POST_EXTRAS=!!d.extras; POST_ACTIVITY=!!d.activity; PUBLISH_BOTH=!!d.publish_both; POST_REEL_COVER=!!d.reel_cover; STORY_SERIES=!!d.story_series;
+    POST_EXTRAS=!!d.extras; POST_ACTIVITY=!!d.activity; POSTED_IN_PLACE=!!d.posted_in_place; PUBLISH_BOTH=!!d.publish_both; POST_REEL_COVER=!!d.reel_cover; STORY_SERIES=!!d.story_series;
     await loadCustomLabels();
     await loadBoardColumns();
     if(POST_EXTRAS&&!MKT_MEMBERS.length)await loadMembers();

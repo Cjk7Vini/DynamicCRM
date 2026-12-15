@@ -1271,6 +1271,23 @@ async function contentBlocksAvailable() {
   } catch (_) { return false; }
 }
 const POST_TYPES = ['bericht', 'reel', 'story', 'carrousel', 'storyreeks'];
+// Geplaatste post blijft in zijn kolom (migratie 040, board_col). Uit: MKT_POSTED_IN_PLACE=0.
+let _hasBoardCol = null;
+async function postBoardColAvailable() {
+  if (_hasBoardCol === true) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema='marketing' AND table_name='content_posts' AND column_name='board_col'"
+    )).rows);
+    if (r.length > 0) _hasBoardCol = true;
+    return r.length > 0;
+  } catch (_) { return false; }
+}
+function postedInPlaceOn() { return process.env.MKT_POSTED_IN_PLACE !== '0'; }
+// Stukje SET voor het plaatsen: onthoud de kolom waar de kaart stond (oude waarde van status).
+async function boardColOnPublishSql() {
+  return (postedInPlaceOn() && await postBoardColAvailable()) ? ", board_col = CASE WHEN status = 'published' THEN board_col ELSE status END" : '';
+}
 let _hasPostType = null;
 async function postTypeAvailable() {
   if (_hasPostType === true) return true;
@@ -1811,6 +1828,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
     const hasBlocks = await contentBlocksAvailable();
     const hasType = await postTypeAvailable();
     const hasExtras = await postExtrasAvailable();
+    const hasBoardCol = postedInPlaceOn() && await postBoardColAvailable();
     const hasBoardPos = await postBoardPosAvailable();
     const hasCarousel = await postCarouselAvailable();
     const hasBoardWeek = await postBoardWeekAvailable();
@@ -1833,6 +1851,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
               ${hasCarousel ? 'p.carousel_asset_ids,' : ''}
               ${hasCarousel ? "(SELECT ca.url FROM marketing.assets ca WHERE ca.id = p.carousel_asset_ids[1] AND ca.workspace_id = p.workspace_id) AS carousel_url, (SELECT ca.resource_type FROM marketing.assets ca WHERE ca.id = p.carousel_asset_ids[1] AND ca.workspace_id = p.workspace_id) AS carousel_type," : ''}
               ${hasBoardWeek ? 'p.board_week,' : ''}
+              ${hasBoardCol ? 'p.board_col,' : ''}
               ${hasCover ? 'p.cover_color,' : ''}
               ${hasComments ? '(SELECT COUNT(*)::int FROM marketing.content_comments cc WHERE cc.post_id=p.id) AS comment_count,' : ''}
               p.asset_id, a.url AS asset_url, a.resource_type AS asset_type, a.filename AS asset_name
@@ -1844,7 +1863,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
         ORDER BY p.scheduled_at ASC NULLS LAST, p.created_at DESC`,
       filterStatus ? [wsId, okClient, filterStatus] : [wsId, okClient]
     )).rows);
-    res.json({ success: true, posts: rows, extras: hasExtras, activity: await postActivityAvailable(), publish_both: hasBoth, reel_cover: hasReelCover, story_series: hasSeries, story_series_max: STORY_SERIES_MAX });
+    res.json({ success: true, posts: rows, extras: hasExtras, activity: await postActivityAvailable(), publish_both: hasBoth, reel_cover: hasReelCover, story_series: hasSeries, story_series_max: STORY_SERIES_MAX, posted_in_place: hasBoardCol });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2102,7 +2121,15 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
     }
     if (b.body !== undefined) { sets.push(`body=$${i++}`); vals.push(b.body === '' ? null : b.body); }
     if (b.channel !== undefined && POST_CHANNELS.includes(b.channel)) { sets.push(`channel=$${i++}`); vals.push(b.channel); }
-    if (b.status !== undefined && await isValidPostStatus(wsId, b.status, postClient)) { sets.push(`status=$${i++}`); vals.push(b.status); }
+    let movedPostedTo;
+    if (b.status !== undefined && await isValidPostStatus(wsId, b.status, postClient)) {
+      if (oldStatus === 'published' && postedInPlaceOn() && await postBoardColAvailable()) {
+        // Een geplaatste post blijft geplaatst (status 'published', de planner pakt hem nooit opnieuw);
+        // verslepen verplaatst alleen de kaart (board_col). Naar 'published' = terug naar "Gepost".
+        movedPostedTo = b.status === 'published' ? null : b.status;
+        sets.push(`board_col=$${i++}`); vals.push(movedPostedTo);
+      } else { sets.push(`status=$${i++}`); vals.push(b.status); }
+    }
     if (b.post_type !== undefined && POST_TYPES.includes(b.post_type) && await postTypeAvailable()
         && (b.post_type !== 'storyreeks' || await storySeriesAvailable())) { sets.push(`post_type=$${i++}`); vals.push(b.post_type); }
     let carouselWarn = null;
@@ -2249,7 +2276,9 @@ router.patch('/api/mkt/posts/:id', requireMkt, async (req, res) => {
        RETURNING id, client_id, title, body, channel, status, scheduled_at, asset_id, auto_publish, publish_channel, published_at, publish_error, approval, approval_note, approval_at, created_at, updated_at${extras ? ', assignees, checklist' : ''}`, vals
     )).rows[0]);
     if (!row) return res.status(404).json({ error: 'Post niet gevonden' });
-    if (b.status !== undefined && oldStatus !== null && row.status !== oldStatus) {
+    if (movedPostedTo) {
+      await logPostActivity(wsId, row.id, req.session.mkt.accountId, req.session.mkt.email, 'moved', movedPostedTo);
+    } else if (b.status !== undefined && oldStatus !== null && row.status !== oldStatus) {
       await logPostActivity(wsId, row.id, req.session.mkt.accountId, req.session.mkt.email, 'moved', row.status);
     }
     res.json({ success: true, post: row, warning: carouselWarn || undefined });
@@ -5418,8 +5447,9 @@ router.post('/api/mkt/clients/:clientId/publish', requireMkt, async (req, res) =
     // Post markeren als gepubliceerd.
     if (postId) {
       try {
+        const bcSql1 = await boardColOnPublishSql();
         await withWriteConnection(async (c) => c.query(
-          `UPDATE marketing.content_posts SET status='published', updated_at=now() WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
+          `UPDATE marketing.content_posts SET status='published', updated_at=now()${bcSql1} WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
           [postId, wsId, okClient]
         ));
       } catch (_) { /* niet blokkerend */ }
@@ -5507,8 +5537,9 @@ async function publishStorySeriesNow(req, res, wsId, okClient, postId) {
     }
     await markChannelPublished(postId, wsId, okClient, 'instagram');
     try {
+      const bcSql2 = await boardColOnPublishSql();
       await withWriteConnection(async (c) => c.query(
-        `UPDATE marketing.content_posts SET status='published', updated_at=now()${guard ? ', publish_state=NULL' : ''} WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
+        `UPDATE marketing.content_posts SET status='published', updated_at=now()${guard ? ', publish_state=NULL' : ''}${bcSql2} WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
         [postId, wsId, okClient]
       ));
     } catch (_) { /* niet blokkerend */ }
@@ -5584,8 +5615,9 @@ async function publishBothNow(req, res, wsId, okClient) {
     if (!errors.length) {
       if (postId) {
         try {
+          const bcSql3 = await boardColOnPublishSql();
           await withWriteConnection(async (c) => c.query(
-            `UPDATE marketing.content_posts SET status='published', updated_at=now() WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
+            `UPDATE marketing.content_posts SET status='published', updated_at=now()${bcSql3} WHERE id=$1 AND workspace_id=$2 AND client_id=$3`,
             [postId, wsId, okClient]
           ));
         } catch (_) { /* niet blokkerend */ }
@@ -9217,7 +9249,7 @@ async function runScheduler() {
         if (!errors.length) {
           // Geplaatst. Een waarschuwing (bijv. omslag niet gelukt) blijft zichtbaar bij de post.
           await withWriteConnection(async (c) => c.query(
-            `UPDATE marketing.content_posts SET published_at=now(), status='published', publish_error=$2, updated_at=now()${guard ? ', publish_state=NULL' : ''} WHERE id=$1`, [post.id, warnings.length ? warnings.join(' ').slice(0, 500) : null]
+            `UPDATE marketing.content_posts SET published_at=now(), status='published', publish_error=$2, updated_at=now()${guard ? ', publish_state=NULL' : ''}${await boardColOnPublishSql()} WHERE id=$1`, [post.id, warnings.length ? warnings.join(' ').slice(0, 500) : null]
           ));
         } else {
           await withWriteConnection(async (c) => c.query(
