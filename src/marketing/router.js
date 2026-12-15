@@ -4556,9 +4556,14 @@ async function metaTokenExpirySecs(tok, app, expiresIn) {
       const d = await graphGet('debug_token', { input_token: tok, access_token: app.appId + '|' + app.appSecret });
       const data = (d && d.data) || {};
       if (data.is_valid) {
-        const exp = Number(data.expires_at);
-        if (exp > 0) { const secs = Math.round(exp - Date.now() / 1000); if (secs > 0) return secs; }
-        else if (exp === 0) return 3650 * 24 * 3600;
+        // Twee grenzen: de vervaldatum van het token (0 = verloopt niet) en het einde van de
+        // gegevenstoegang (data_access_expires_at, meestal 90 dagen na de laatste login). De vroegste
+        // telt: daarna geeft het token geen cijfers meer. Zonder beide: verloopt niet (10 jaar,
+        // in de workspace getoond als "verloopt niet").
+        const nowS = Date.now() / 1000;
+        const limits = [Number(data.expires_at), Number(data.data_access_expires_at)].filter((x) => Number.isFinite(x) && x > 0);
+        if (limits.length) { const secs = Math.round(Math.min(...limits) - nowS); if (secs > 0) return secs; }
+        else if (Number(data.expires_at) === 0) return 3650 * 24 * 3600;
       }
     } catch (_) { /* geen antwoord: terugval hieronder */ }
   }

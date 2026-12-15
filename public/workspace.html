@@ -2431,6 +2431,7 @@ async function loadKoppelingenOverview(){
     var d=Math.ceil(ms/86400000);
     if(d<=0)return '<span style="font-size:12px;font-weight:700;color:#991b1b;background:#fee2e2;padding:2px 8px;border-radius:20px">verlopen - verleng nu</span>';
     if(d<=14)return '<span style="font-size:12px;font-weight:700;color:#92400e;background:#fef3c7;padding:2px 8px;border-radius:20px">verloopt over '+d+' dag'+(d===1?'':'en')+'</span>';
+    if(d>1000)return '<span style="font-size:12px;font-weight:700;color:#166534;background:#dcfce7;padding:2px 8px;border-radius:20px" title="Volgens Meta verloopt dit token niet">verloopt niet</span>';
     return '<span style="font-size:12px;font-weight:700;color:#166534;background:#dcfce7;padding:2px 8px;border-radius:20px">nog '+d+' dagen</span>';
   }
   try{
