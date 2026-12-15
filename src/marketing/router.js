@@ -10496,4 +10496,97 @@ router.get('/api/mkt/cron/campaign-agent', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// =======================================================================
+// VISUALS (Content planning): voorbeeld van het Instagram-profiel met de geplande posts
+// (december 2026). Profiel en echte posts via dezelfde route als de rapportage (pickIgRoute).
+// Een klant-login krijgt alleen het eigen Instagram-account van de klant, nooit dat van de werkplek.
+// Verslepen in Visuals wisselt de datums van twee geplande posts (swap-dates). Uit: MKT_VISUALS=0.
+// =======================================================================
+function visualsOn() { return process.env.MKT_VISUALS !== '0'; }
+router.get('/api/mkt/clients/:clientId/ig-profile', requireMkt, async (req, res) => {
+  try {
+    if (!visualsOn()) return res.json({ success: true, configured: false, off: true });
+    if (!mktClientMayView(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const creds = await resolveClientMeta(wsId, okClient);
+    if (mktClientLocked(req)) {
+      // Klant-login: geen werkplek-Instagram als terugval.
+      creds.igUserId = creds.clientIgUserId || null;
+    }
+    if (!((creds.token && creds.igUserId) || creds.igLoginToken)) return res.json({ success: true, configured: false });
+    const route = await pickIgRoute(creds);
+    if (!route.tok || !route.uid) return res.json({ success: true, configured: false });
+    const out = { success: true, configured: true, account: null, media: [], errors: {} };
+    const baseFields = 'username,name,profile_picture_url,followers_count,follows_count,media_count';
+    try {
+      let a;
+      try { a = await route.get(`${route.uid}`, { fields: baseFields + (route.isIgLogin ? '' : ',biography,website'), access_token: route.tok }); }
+      catch (_) { a = await route.get(`${route.uid}`, { fields: baseFields, access_token: route.tok }); }
+      out.account = {
+        username: a.username || null, name: a.name || null, biography: a.biography || '', website: a.website || null,
+        picture: a.profile_picture_url || null, followers: a.followers_count ?? null, following: a.follows_count ?? null, media: a.media_count ?? null,
+      };
+    } catch (e) { out.errors.account = e.message; }
+    try {
+      const m = await route.get(`${route.uid}/media`, {
+        fields: 'id,caption,media_type,media_product_type,timestamp,permalink,media_url,thumbnail_url', limit: '24', access_token: route.tok,
+      });
+      out.media = (m.data || []).map((p) => ({
+        id: String(p.id), caption: String(p.caption || '').slice(0, 2200), media_type: p.media_type || null,
+        product: p.media_product_type || null, timestamp: p.timestamp || null, permalink: p.permalink || null,
+        media_url: p.media_url || null, thumb: p.thumbnail_url || p.media_url || null,
+      }));
+    } catch (e) { out.errors.media = e.message; }
+    res.json(out);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Datums van twee geplande posts van dezelfde klant omwisselen (Visuals, slepen). In één transactie.
+router.post('/api/mkt/clients/:clientId/posts/swap-dates', requireMkt, async (req, res) => {
+  try {
+    if (!visualsOn()) return res.status(403).json({ error: 'Visuals staat uit' });
+    if (!mktMayEditContent(req, req.params.clientId)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const a = parseInt(req.body && req.body.a, 10); const b = parseInt(req.body && req.body.b, 10);
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a === b) return res.status(400).json({ error: 'Kies twee verschillende posts' });
+    const hasBoth = await publishBothAvailable().catch(() => false);
+    const result = await withWriteConnection(async (c) => {
+      await c.query('BEGIN');
+      try {
+        const rows = (await c.query(
+          `SELECT id, title, scheduled_at, auto_publish, status, published_at${hasBoth ? ', ig_published_at, fb_published_at' : ''}
+             FROM marketing.content_posts WHERE id = ANY($1::int[]) AND workspace_id=$2 AND client_id=$3 FOR UPDATE`,
+          [[a, b], wsId, okClient]
+        )).rows;
+        if (rows.length !== 2) { await c.query('ROLLBACK'); return { code: 404, error: 'Post niet gevonden' }; }
+        const pa = rows.find((r) => r.id === a); const pb = rows.find((r) => r.id === b);
+        const posted = (r) => r.status === 'published' || r.published_at || r.ig_published_at || r.fb_published_at;
+        if (posted(pa) || posted(pb)) { await c.query('ROLLBACK'); return { code: 400, error: 'Een geplaatste post kun je niet meer verschuiven' }; }
+        if (!pa.scheduled_at || !pb.scheduled_at) { await c.query('ROLLBACK'); return { code: 400, error: 'Beide posts moeten een datum hebben' }; }
+        if (mktClientLocked(req) && (pa.auto_publish || pb.auto_publish)) {
+          await c.query('ROLLBACK'); return { code: 403, error: 'Een post die automatisch geplaatst wordt, kan alleen je marketingteam verschuiven.' };
+        }
+        const now = Date.now();
+        // Een automatische post naar een tijd in het verleden zou meteen geplaatst worden: weigeren.
+        if ((pa.auto_publish && new Date(pb.scheduled_at).getTime() <= now) || (pb.auto_publish && new Date(pa.scheduled_at).getTime() <= now)) {
+          await c.query('ROLLBACK'); return { code: 400, error: 'Dat kan niet: een post die automatisch geplaatst wordt, zou dan een tijd in het verleden krijgen en meteen geplaatst worden.' };
+        }
+        const upd = (id, when, auto) => c.query(
+          `UPDATE marketing.content_posts SET scheduled_at=$1, updated_at=now()${auto ? ', publish_attempts=0, publish_error=NULL' : ''} WHERE id=$2 AND workspace_id=$3 AND client_id=$4`,
+          [when, id, wsId, okClient]
+        );
+        await upd(pa.id, pb.scheduled_at, pa.auto_publish);
+        await upd(pb.id, pa.scheduled_at, pb.auto_publish);
+        await c.query('COMMIT');
+        return { ok: true, a: { id: pa.id, scheduled_at: pb.scheduled_at }, b: { id: pb.id, scheduled_at: pa.scheduled_at } };
+      } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+    });
+    if (!result.ok) return res.status(result.code).json({ error: result.error });
+    res.json({ success: true, a: result.a, b: result.b });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 export default router;
