@@ -2919,7 +2919,7 @@ async function agFields(req, b, partial, keepAssignee, curClientId) {
   return { v };
 }
 const AG_RET = `RETURNING id`;
-router.post('/api/mkt/agenda/items', requireMkt, async (req, res) => {
+async function agendaCreateHandler(req, res) {
   try {
     if (!agGuard(req, res)) return;
     if (!(await agendaAvailable())) return res.status(503).json({ error: 'De agenda is nog niet ingeschakeld (migratie 030).' });
@@ -2950,7 +2950,8 @@ router.post('/api/mkt/agenda/items', requireMkt, async (req, res) => {
     });
     res.json({ success: true, id: row.id });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
+}
+router.post('/api/mkt/agenda/items', requireMkt, agendaCreateHandler);
 // Een taak of een hele reeks bijwerken.
 router.patch('/api/mkt/agenda/items/:id', requireMkt, async (req, res) => {
   try {
@@ -7102,9 +7103,9 @@ async function assistExplain(onderwerp, period, punten) {
   } catch (_) { return { samenvatting: '', ai: false }; }
 }
 // Roept een bestaande route intern aan (zelfde sessie), en geeft { status, body } terug.
-function runInternal(handler, req, query) {
+function runInternal(handler, req, query, body) {
   return new Promise((resolve) => {
-    const fakeReq = { params: req.params, query: query || {}, session: req.session, headers: {} };
+    const fakeReq = { params: req.params || {}, query: query || {}, body: body || {}, session: req.session, headers: {} };
     const fakeRes = {
       statusCode: 200,
       status(c) { this.statusCode = c; return this; },
@@ -7243,7 +7244,7 @@ function campAssistRow(r) {
     leads: pickLeadCount(r && r.actions) || 0,
   };
 }
-router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (req, res) => {
+async function campaignAssistantHandler(req, res) {
   try {
     if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
     const wsId = req.session.mkt.workspaceId;
@@ -7308,14 +7309,15 @@ router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, async (
       advertenties: input.ads.filter((a) => a.campaign_id === c.id).map((a) => ({ naam: a.name, status: a.status, ...fig(a.cur) }))
         .sort((x, y) => y.besteed - x.besteed),
     }));
-    const ex = await assistExplain('de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    const ex = (req.body && req.body.ai === false) ? { samenvatting: '', ai: false } : await assistExplain('de campagnes van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
     res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten, overzicht });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
+}
+router.post('/api/mkt/clients/:clientId/campaign-assistant', requireMkt, campaignAssistantHandler);
 // Organische assistent: de planning (uit de eigen database, met de controle vooraf van het bord)
 // en de Instagram-resultaten van de gekozen periode (7, 14, 21 of 28 dagen; precies de cijfers
 // van de rapportage, die vergelijkt met de even lange periode ervoor).
-router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, async (req, res) => {
+async function organicAssistantHandler(req, res) {
   try {
     if (mktClientLocked(req) || !mktCanManage(req)) return res.status(403).json({ error: 'Alleen voor het team' });
     const wsId = req.session.mkt.workspaceId;
@@ -7370,10 +7372,11 @@ router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, async (r
     }
     const norms = (await loadOrganicKpis(wsId)).kpis;
     const punten = organicSignals({ now, plan, ig, dagen }, norms);
-    const ex = await assistExplain('de organische Instagram-content en de contentplanning van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
+    const ex = (req.body && req.body.ai === false) ? { samenvatting: '', ai: false } : await assistExplain('de organische Instagram-content en de contentplanning van een lokale ondernemer (bijv. een fysiopraktijk of sportschool)', period, punten);
     res.json({ success: true, periode: period, samenvatting: ex.samenvatting, ai: ex.ai, punten });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
+}
+router.post('/api/mkt/clients/:clientId/organic-assistant', requireMkt, organicAssistantHandler);
 // Van advertentie tot lid: uitgaven in Meta naast de leads, afspraken en leden van de gekoppelde
 // praktijk in het CRM (alleen lezen). Geen namen, e-mail of telefoon: alleen aantallen en datums.
 // Alleen het team; de praktijk koppelt de superadmin (migratie 038). Uit: MKT_LEADFUNNEL=0.
@@ -10320,6 +10323,144 @@ router.get('/api/mkt/workspace/meta-status', requireMkt, async (req, res) => {
     } catch (e) {
       return res.json({ success: true, connected: false, live: false, has, error: e.message });
     }
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// =======================================================================
+// CAMPAGNE-ASSISTENT AUTOMATISCH (agent) - migratie 039, proef bij één klant
+// Elke ochtend (EasyCron: /api/mkt/cron/campaign-agent?cron_secret=...) kijkt de agent bij elke klant
+// met marketing.clients.agent_enabled = true de campagnes en het organische deel na, met precies
+// dezelfde controles als de knop in de Ad Machine (campaignAssistantHandler, organicAssistantHandler,
+// zonder AI-uitleg), en zet de punten met niveau "hoog" of "aandacht" als taak in de To do van die
+// klant, toegewezen aan de eigenaar van de werkplek. Remmen: hoogstens één run per klant per dag
+// (agent_runs, uniek per dag), geen nieuwe taak zolang er voor hetzelfde punt een open taak staat of
+// er de afgelopen 7 dagen al een was, en hoogstens AGENT_MAX_TODOS nieuwe taken per run.
+// Een mail met wat er gevonden is gaat naar support (proef). Uit: MKT_AGENT=0; mail uit: MKT_AGENT_MAIL=0.
+// =======================================================================
+const AGENT_MAX_TODOS = 8;
+function agentOn() { return process.env.MKT_AGENT !== '0'; }
+async function agentAvailable() {
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.tables WHERE table_schema='marketing' AND table_name='agent_todos'"
+    )).rows);
+    return r.length > 0;
+  } catch (_) { return false; }
+}
+function agentTodoTitle(p) {
+  const first = (Array.isArray(p.posts) && p.posts.length) ? (p.posts[0].titel || '') : '';
+  const extra = p.advertentie ? (' (' + p.advertentie + ')')
+    : (p.campagne ? (' (' + p.campagne + ')')
+      : (first ? (': ' + first + (p.posts.length > 1 ? (' en ' + (p.posts.length - 1) + ' meer') : '')) : ''));
+  return ('Assistent: ' + (p.titel || 'Campagne') + extra).slice(0, 480);
+}
+async function runCampaignAgent(cl, opts = {}) {
+  const wsId = cl.workspace_id; const clientId = cl.id;
+  const result = { klant: cl.name, client_id: clientId, nieuwe_taken: [], overgeslagen: 0, fouten: [] };
+  // Hoogstens één run per klant per dag (ook bij twee servers of een herhaalde aanroep).
+  const day = agToday();
+  if (!opts.force) {
+    const got = await withWriteConnection(async (c) => (await c.query(
+      'INSERT INTO marketing.agent_runs (workspace_id, client_id, run_day) VALUES ($1,$2,$3) ON CONFLICT (client_id, run_day) DO NOTHING RETURNING id',
+      [wsId, clientId, day]
+    )).rows[0]);
+    if (!got) { result.status = 'vandaag al gedraaid'; return result; }
+  }
+  const owner = await withReadConnection(async (c) => (await c.query(
+    `SELECT id FROM marketing.accounts WHERE workspace_id=$1 AND role='owner' AND active=true AND (banned IS NULL OR banned=false) ORDER BY id LIMIT 1`, [wsId]
+  )).rows[0]);
+  const session = { mkt: { workspaceId: wsId, accountId: owner ? owner.id : null, role: 'owner', email: 'assistent' } };
+  const fakeReq = { params: { clientId: String(clientId) }, session };
+  const punten = [];
+  const camp = await runInternal(campaignAssistantHandler, fakeReq, {}, { dagen: 28, ai: false });
+  if (camp.status === 200 && camp.body && Array.isArray(camp.body.punten)) camp.body.punten.forEach((p) => punten.push({ ...p, _deel: 'camp' }));
+  else {
+    const msg = (camp.body && camp.body.error) || 'onbekende fout';
+    result.fouten.push('Campagnes: ' + msg);
+    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De campagnecijfers konden niet worden opgehaald', _deel: 'camp' });
+  }
+  const org = await runInternal(organicAssistantHandler, fakeReq, {}, { dagen: 28, ai: false });
+  if (org.status === 200 && org.body && Array.isArray(org.body.punten)) org.body.punten.forEach((p) => punten.push({ ...p, _deel: 'org' }));
+  else {
+    const msg = (org.body && org.body.error) || 'onbekende fout';
+    result.fouten.push('Organisch: ' + msg);
+    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De organische cijfers konden niet worden opgehaald', _deel: 'org' });
+  }
+  const todo = punten.filter((p) => p.niveau === 'hoog' || p.niveau === 'aandacht')
+    .sort((a, b) => (a.niveau === b.niveau ? 0 : (a.niveau === 'hoog' ? -1 : 1)));
+  for (const p of todo) {
+    const key = p._deel + ':' + p.id;
+    const recent = await withReadConnection(async (c) => (await c.query(
+      `SELECT 1 FROM marketing.agent_todos t
+         LEFT JOIN marketing.client_items ci ON ci.id = t.item_id AND ci.workspace_id = t.workspace_id
+        WHERE t.client_id=$1 AND t.workspace_id=$2 AND t.signal_key=$3
+          AND ((ci.id IS NOT NULL AND ci.done = false) OR t.created_at > now() - interval '7 days')
+        LIMIT 1`, [clientId, wsId, key]
+    )).rows[0]);
+    if (recent) { result.overgeslagen += 1; continue; }
+    if (result.nieuwe_taken.length >= AGENT_MAX_TODOS) { result.overgeslagen += 1; continue; }
+    const title = agentTodoTitle(p);
+    const r = await runInternal(agendaCreateHandler, { params: {}, session }, {}, {
+      title, client_id: clientId, planned_date: day, priority: p.niveau === 'hoog' ? 'hoog' : 'normaal', item_type: 'taak',
+      ...(owner ? { assignee_account_id: owner.id } : {}),
+    });
+    if (r.status !== 200 || !r.body || !r.body.id) { result.fouten.push('Taak maken mislukt (' + title + '): ' + ((r.body && r.body.error) || r.status)); continue; }
+    await withWriteConnection(async (c) => c.query(
+      'INSERT INTO marketing.agent_todos (workspace_id, client_id, signal_key, item_id) VALUES ($1,$2,$3,$4)', [wsId, clientId, key, r.body.id]
+    ));
+    result.nieuwe_taken.push({ titel: title, prioriteit: p.niveau === 'hoog' ? 'hoog' : 'normaal' });
+  }
+  result.status = 'klaar';
+  try {
+    await withWriteConnection(async (c) => c.query(
+      'UPDATE marketing.agent_runs SET result=$1 WHERE client_id=$2 AND run_day=$3', [JSON.stringify(result), clientId, day]
+    ));
+  } catch (_) { /* logboek optioneel */ }
+  return result;
+}
+async function sendAgentMail(results) {
+  const lines = [];
+  results.forEach((r) => {
+    lines.push(r.klant + ':');
+    if (r.nieuwe_taken.length) r.nieuwe_taken.forEach((t) => lines.push('- Nieuwe taak' + (t.prioriteit === 'hoog' ? ' (hoog)' : '') + ': ' + t.titel.replace(/^Assistent: /, '')));
+    else lines.push('- Geen nieuwe taken.');
+    if (r.overgeslagen) lines.push('- ' + r.overgeslagen + ' punt(en) overgeslagen: er staat al een taak voor, of de grens van ' + AGENT_MAX_TODOS + ' per dag is bereikt.');
+    r.fouten.forEach((f) => lines.push('- Let op: ' + f));
+    lines.push('');
+  });
+  const text = 'Goedemorgen,\n\nDe Campagne-assistent heeft vanochtend de cijfers nagekeken.\n\n' + lines.join('\n') + 'De taken staan in de To do van de klant.\n\nMarketing Studio';
+  const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px">' +
+    text.split('\n').map((l) => l ? '<div>' + mailEsc(l) + '</div>' : '<div style="height:10px"></div>').join('') + '</div>';
+  const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
+  return _mktMailer({ ...(fromAddr ? { from: `"Marketing Studio" <${fromAddr}>` } : {}), to: mktSupportEmail(), subject: 'Campagne-assistent: ' + results.map((r) => r.klant).join(', '), text, html });
+}
+router.get('/api/mkt/cron/campaign-agent', async (req, res) => {
+  try {
+    const secret = process.env.CRON_SECRET;
+    const provided = req.headers['x-cron-secret'] || req.query.cron_secret;
+    if (!secret || !provided || provided !== secret) return res.status(401).json({ error: 'Ongeautoriseerde cron aanroep' });
+    if (!agentOn()) return res.json({ success: true, uit: true, note: 'MKT_AGENT=0: de agent staat uit' });
+    if (!(await agentAvailable()) || !(await agendaAvailable())) return res.json({ success: true, note: 'migratie 039 (of 030) is nog niet gedraaid; de agent doet niets' });
+    let clients = [];
+    try {
+      clients = await withReadConnection(async (c) => (await c.query(
+        'SELECT id, workspace_id, name FROM marketing.clients WHERE agent_enabled = true ORDER BY id'
+      )).rows);
+    } catch (_) { return res.json({ success: true, note: 'migratie 039 is nog niet gedraaid; de agent doet niets' }); }
+    const force = req.query.force === '1';
+    const results = [];
+    for (const cl of clients) {
+      try { results.push(await runCampaignAgent(cl, { force })); }
+      catch (e) { results.push({ klant: cl.name, client_id: cl.id, nieuwe_taken: [], overgeslagen: 0, fouten: ['De agent liep vast: ' + ((e && e.message) || 'fout')], status: 'fout' }); }
+    }
+    const worth = results.filter((r) => r.status !== 'vandaag al gedraaid' && (r.nieuwe_taken.length || r.fouten.length));
+    let mail = false;
+    if (worth.length && process.env.MKT_AGENT_MAIL !== '0' && _mktMailer && process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+      mail = true;
+      sendAgentMail(worth).catch((e) => console.warn('[campaign-agent] mail mislukt:', e && e.message));
+    }
+    console.log('[campaign-agent]', JSON.stringify(results.map((r) => ({ client: r.client_id, status: r.status, nieuw: r.nieuwe_taken.length, fouten: r.fouten.length }))));
+    res.json({ success: true, klanten: results.length, mail, resultaten: results });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
