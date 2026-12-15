@@ -149,3 +149,8 @@ Samenvatting om de werkwijze op af te stemmen, geen juridisch advies. Leidend: [
 - Gegevens verzamelen door te scrapen of buiten de API om.
 - Aangepaste cijfers tonen als cijfers van Meta zonder dat te vermelden (onze correctieregels zijn gemeten, staan in `CLAUDE.md` en hebben een noodknop).
 - Rechten gebruiken voor een ander doel dan in de App Review is opgegeven.
+
+## Dubbele belpogingen (dashboard)
+- **Oorzaak:** de knop "Poging registreren" bleef klikbaar terwijl het opslaan liep, en de server controleerde niet of dezelfde poging net was opgeslagen. Een dubbele klik (of een tweede klik omdat er niets leek te gebeuren) gaf twee pogingen in dezelfde minuut, met opvolgende nummers. Gezien in december 2026.
+- **Herkennen:** in "Belpoging beheren" twee pogingen met dezelfde uitkomst op exact dezelfde tijd.
+- **Oplossing:** knoppen uit tijdens het opslaan (`bpSetBusy`), en op de server per lead een advisory lock met een controle op dezelfde uitkomst en notitie binnen 15 seconden. Oude werking: `BELPOGING_DEDUP=0`.

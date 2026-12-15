@@ -6701,17 +6701,52 @@ app.post('/api/belpoging', requireAuth, async (req, res) => {
     if (!lead) return res.status(404).json({ error: 'Lead niet gevonden' });
     if (!mayManagePractice(req, lead.praktijk_code)) return res.status(403).json({ error: 'Geen toegang' });
 
-    const existing = await withReadConnection(async (client) => {
-      return (await client.query('SELECT COUNT(*) as cnt FROM belpogingen WHERE lead_id=$1', [lead_id])).rows[0];
-    });
-    const pogingNummer = parseInt(existing.cnt) + 1;
+    // Nooit dubbel (december 2026: een dubbele klik op "Poging registreren" gaf twee pogingen in
+    // dezelfde minuut). Per lead om de beurt (advisory lock in een transactie), de telling op de
+    // schrijfverbinding, en dezelfde poging (zelfde uitkomst en notitie) binnen 15 seconden telt als
+    // dezelfde: dan wordt niets opnieuw opgeslagen. Oude werking: BELPOGING_DEDUP=0.
+    const dedupOn = process.env.BELPOGING_DEDUP !== '0';
+    let pogingNummer = null;
+    let duplicate = false;
 
     await withWriteConnection(async (client) => {
-      await client.query(
-        `INSERT INTO belpogingen (lead_id, praktijk_code, poging_nummer, uitkomst, notitie, volgende_belpoging, aangemaakt_op)
-         VALUES ($1, (SELECT praktijk_code FROM leads WHERE id=$1), $2, $3, $4, $5, NOW())`,
-        [lead_id, pogingNummer, uitkomst || 'geen_gehoor', notitie || null, volgende_belpoging || null]
-      );
+      if (dedupOn) {
+        await client.query('BEGIN');
+        try {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('belpoging:' || $1::text))", [String(lead_id)]);
+          const dup = (await client.query(
+            `SELECT poging_nummer FROM belpogingen
+              WHERE lead_id=$1 AND uitkomst=$2 AND COALESCE(notitie,'')=COALESCE($3,'')
+                AND aangemaakt_op > NOW() - interval '15 seconds'
+              ORDER BY aangemaakt_op DESC LIMIT 1`,
+            [lead_id, uitkomst || 'geen_gehoor', notitie || null]
+          )).rows[0];
+          if (dup) { duplicate = true; pogingNummer = dup.poging_nummer; await client.query('COMMIT'); return; }
+          const cnt = (await client.query('SELECT COUNT(*) AS cnt FROM belpogingen WHERE lead_id=$1', [lead_id])).rows[0];
+          pogingNummer = parseInt(cnt.cnt, 10) + 1;
+          await client.query(
+            `INSERT INTO belpogingen (lead_id, praktijk_code, poging_nummer, uitkomst, notitie, volgende_belpoging, aangemaakt_op)
+             VALUES ($1, (SELECT praktijk_code FROM leads WHERE id=$1), $2, $3, $4, $5, NOW())`,
+            [lead_id, pogingNummer, uitkomst || 'geen_gehoor', notitie || null, volgende_belpoging || null]
+          );
+          await client.query('COMMIT');
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw e;
+        }
+      } else {
+        const existing = (await client.query('SELECT COUNT(*) as cnt FROM belpogingen WHERE lead_id=$1', [lead_id])).rows[0];
+        pogingNummer = parseInt(existing.cnt) + 1;
+        await client.query(
+          `INSERT INTO belpogingen (lead_id, praktijk_code, poging_nummer, uitkomst, notitie, volgende_belpoging, aangemaakt_op)
+           VALUES ($1, (SELECT praktijk_code FROM leads WHERE id=$1), $2, $3, $4, $5, NOW())`,
+          [lead_id, pogingNummer, uitkomst || 'geen_gehoor', notitie || null, volgende_belpoging || null]
+        );
+      }
+    });
+    // Ook bij een dubbele aanvraag de status bijwerken: dat is altijd hetzelfde resultaat, en zo gaat
+    // "Bedenktijd" vlak na een gewone poging met dezelfde notitie niet verloren.
+    await withWriteConnection(async (client) => {
       // Een lead in bedenktijd blijft in bedenktijd bij een volgende poging (tot afspraak, lid
       // of geen interesse). Oude werking (altijd terug naar Benaderd): BELPOGING_KEEP_BEDENKTIJD=0.
       const keepBedenktijd = process.env.BELPOGING_KEEP_BEDENKTIJD !== '0';
@@ -6737,7 +6772,7 @@ app.post('/api/belpoging', requireAuth, async (req, res) => {
       }
     });
 
-    res.json({ success: true, poging_nummer: pogingNummer });
+    res.json({ success: true, poging_nummer: pogingNummer, ...(duplicate ? { duplicate: true } : {}) });
   } catch (e) {
     console.error('Belpoging post error:', e);
     res.status(500).json({ success: false, error: e.message });

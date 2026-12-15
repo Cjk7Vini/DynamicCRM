@@ -4036,7 +4036,7 @@
                     <input type="time" id="lpBpTime" style="padding:8px 10px;border:1px solid #e4e4e8;border-radius:6px;font-size:13px;font-family:inherit;box-sizing:border-box;">
                 </div>
                 <div id="lpBpMsg" style="display:none;font-size:12px;margin-bottom:8px;"></div>
-                <button onclick="leadStartBelpoging('${l.id}')" style="width:100%;padding:9px 14px;border:1px solid #172554;background:#172554;color:#fff;border-radius:8px;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer;margin-bottom:16px;">Bel-afspraak starten</button>
+                <button id="lpBpBtn" onclick="leadStartBelpoging('${l.id}')" style="width:100%;padding:9px 14px;border:1px solid #172554;background:#172554;color:#fff;border-radius:8px;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer;margin-bottom:16px;">Bel-afspraak starten</button>
 
                 <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#9090a8;margin:6px 0 10px;">Notities</div>
                 <div id="lpNotes">${notesHtml}</div>
@@ -4137,12 +4137,14 @@
         // zodat een lead die nooit via de reminder-mail binnenkwam alsnog opvolgbaar is
         // onder Belpogingen (met notitie + optioneel een volgende beldatum).
         async function leadStartBelpoging(id) {
+            if (_bpBusy) return;
             const notitie = (document.getElementById('lpBpNote')?.value || '').trim();
             const datum = document.getElementById('lpBpDate')?.value;
             const tijd = document.getElementById('lpBpTime')?.value;
             const volgende = datum ? new Date(datum + 'T' + (tijd || '09:00')).toISOString() : null;
             const msg = document.getElementById('lpBpMsg');
             const show = (t, c) => { if (msg) { msg.style.display = 'block'; msg.style.color = c; msg.textContent = t; } };
+            bpSetBusy(true);
             try {
                 const r = await fetch('/api/belpoging', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
@@ -4155,7 +4157,7 @@
                 if (typeof refreshLeadsBadge === 'function') refreshLeadsBadge();
             } catch (e) {
                 show('Kon bel-afspraak niet starten: ' + e.message, '#b91c1c');
-            }
+            } finally { bpSetBusy(false); }
         }
 
         async function leadDelete(id) {
@@ -6426,13 +6428,21 @@
             if (modal) modal.style.display = 'none';
         }
 
+        // Eén belpoging tegelijk: een tweede klik tijdens het opslaan doet niets (gaf dubbele pogingen).
+        let _bpBusy = false;
+        function bpSetBusy(on) {
+            _bpBusy = on;
+            document.querySelectorAll('#genericBpBody button, #lpBpBtn').forEach(b => { b.disabled = on; b.style.opacity = on ? '0.6' : ''; });
+        }
         async function slaaBpOp(leadId) {
+            if (_bpBusy) return;
             const uitkomst = document.getElementById('bpUitkomst').value;
             const notitie = document.getElementById('bpNotitie').value.trim();
             const datum = document.getElementById('bpDatum').value;
             const tijd = document.getElementById('bpTijd').value;
             const volgende = datum ? new Date(datum + 'T' + (tijd || '09:00')).toISOString() : null;
 
+            bpSetBusy(true);
             try {
                 const r = await fetch('/api/belpoging', {
                     method: 'POST',
@@ -6444,6 +6454,7 @@
                 if (d.success) { sluitBpModal(); loadBelpogingen(); }
                 else alert('Fout bij opslaan: ' + d.error);
             } catch(e) { alert('Fout: ' + e.message); }
+            finally { bpSetBusy(false); }
         }
 
         // Eén poging/notitie verwijderen, daarna de modal verversen.
@@ -6499,10 +6510,12 @@
         // Lead gesproken, wil nog nadenken: poging als "Gesproken" (met notitie en eventueel de
         // volgende belpoging) en de lead op Bedenktijd. Blijft in de belpogingenlijst staan.
         async function bpBedenktijd(leadId) {
+            if (_bpBusy) return;
             const notitie = document.getElementById('bpNotitie').value.trim();
             const datum = document.getElementById('bpDatum').value;
             const tijd = document.getElementById('bpTijd').value;
             const volgende = datum ? new Date(datum + 'T' + (tijd || '09:00')).toISOString() : null;
+            bpSetBusy(true);
             try {
                 const r = await fetch('/api/belpoging', {
                     method: 'POST',
@@ -6514,6 +6527,7 @@
                 if (r.ok && d.success) { sluitBpModal(); loadBelpogingen(); }
                 else alert('Fout bij opslaan: ' + (d.error || 'onbekend'));
             } catch(e) { alert('Fout: ' + e.message); }
+            finally { bpSetBusy(false); }
         }
 
         async function bpGeenInteresse(leadId) {
