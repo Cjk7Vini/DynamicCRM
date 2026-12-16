@@ -291,6 +291,24 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
 .ag-prio input{width:auto;margin-top:3px;accent-color:var(--accent)}
 .ag-prio small{display:block;color:var(--muted);font-size:12px}
 .ag-row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+/* Analyse bij een taak van de Campagne-assistent */
+.an-box{background:var(--bg-2);border:1px solid var(--line-2);border-left:4px solid var(--warn);border-radius:12px;padding:14px 16px;margin:0 0 16px}
+.an-box.hoog{border-left-color:var(--err)}
+.an-title{font-size:14px;font-weight:700;display:flex;gap:8px;align-items:center}
+.an-meta{font-size:11.5px;color:var(--muted);margin:2px 0 4px}
+.an-h{font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin:12px 0 5px}
+.an-p{font-size:13.5px;color:var(--ink-2);overflow-wrap:break-word}
+.an-nums{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
+.an-num{background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:0}
+.an-num .k{font-size:11px;color:var(--muted)}
+.an-num .v{font-size:15px;font-weight:700;overflow-wrap:break-word}
+.an-ctl{display:flex;flex-direction:column;gap:7px}
+.an-ctl label{display:flex;gap:9px;align-items:flex-start;font-size:13.5px;color:var(--ink-2);font-weight:500;margin:0;cursor:pointer}
+.an-ctl input{width:auto;margin-top:3px;accent-color:var(--accent);flex:none}
+.an-ctl label.ok span{color:var(--muted);text-decoration:line-through}
+.an-chip{display:inline-flex;align-items:center;font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;background:var(--warn-soft);color:var(--warn)}
+.an-chip.hoog{background:var(--err-soft);color:var(--err)}
+.an-chip.an{background:var(--accent-soft);color:var(--accent-2)}
 .ov-prog{height:6px;background:var(--panel-3);border-radius:4px;overflow:hidden;margin:2px 0 10px}
 .ov-prog span{display:block;height:100%;background:var(--accent)}
 .ov-task{display:flex;align-items:center;gap:11px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px;min-width:0}
@@ -1055,6 +1073,7 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
     <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px">Alleen een taaknaam is verplicht. De rest is optioneel.</div>
     <div id="agMsg" class="inline-msg"></div>
     <div class="field"><label>Wat moet er gebeuren?</label><input id="agTitle" maxlength="500" placeholder="Bijv. 3 Reels editen" onkeydown="if(event.key==='Enter')agSave()"></div>
+    <div id="agAnalysis" style="display:none"></div>
     <div class="ag-row2">
       <div class="field"><label>Klant</label><select id="agClient"></select></div>
       <div class="field"><label>Geplande dag</label><input type="date" id="agDate"></div>
@@ -1076,8 +1095,8 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
       <div class="field" id="agCatWrap"><label>Categorie</label><select id="agCat"></select></div>
       <div class="field"><label>Toewijzen aan</label><select id="agAssignee"></select></div>
     </div>
-    <div class="field"><label>Link (optioneel)</label><input id="agUrl" placeholder="https://"></div>
-    <div class="ag-row2">
+    <div class="field" id="agUrlWrap"><label>Link (optioneel)</label><input id="agUrl" placeholder="https://"></div>
+    <div class="ag-row2" id="agRecurRow">
       <div class="field"><label>Herhalen</label><select id="agRecur" onchange="agRecurChange()"><option value="">Niet herhalen</option><option value="daily">Elke dag</option><option value="weekdays">Elke werkdag (ma t/m vr)</option><option value="weekly">Elke week</option><option value="biweekly">Om de week</option><option value="monthly">Elke maand</option></select></div>
       <div class="field" id="agUntilWrap" style="display:none"><label>Herhalen tot en met (optioneel)</label><input type="date" id="agUntil"></div>
     </div>
@@ -2889,6 +2908,7 @@ function agCard(it,big){
   if(showClient)meta.push(esc(it.client_name||'Intern'));
   if(it.category_name)meta.push('<span style="display:inline-flex;align-items:center;gap:4px"><span class="ov-dot" style="width:7px;height:7px;background:'+esc(it.category_color||'#8ba8ae')+'"></span>'+esc(it.category_name)+'</span>');
   if(it.item_type==='afspraak')meta.push('Afspraak');
+  if(agHasAnalysis(it))meta.push('<span class="an-chip an" title="Er staat een analyse bij deze taak">Analyse</span>');
   if(it.due_date&&it.due_date!==it.planned_date){var late=!it.done&&it.due_date<agToday();meta.push('<span class="'+(late?'ag-late':'')+'">deadline '+esc(agDayLbl(it.due_date))+'</span>');}
   if(it.virtual||it.series_id)meta.push('&#8635;');
   if(it.assignee_name)meta.push('<span class="ag-ini" title="'+esc(it.assignee_name)+'">'+esc(agIni(it.assignee_name))+'</span>');
@@ -3057,6 +3077,7 @@ function agOpenNew(day,title){
   agSetPrio('normaal');
   document.getElementById('agCat').value='';
   document.getElementById('agScopeWrap').style.display='none';
+  agShowAnalysis(null);
   document.getElementById('agDelBtn').style.display='none';
   document.getElementById('agModal').classList.add('open');
   setTimeout(function(){document.getElementById('agTitle').focus();},50);
@@ -3086,8 +3107,48 @@ async function agEdit(id){
   Array.prototype.forEach.call(document.querySelectorAll('input[name="agScope"]'),function(r){r.checked=(r.value==='one');});
   if(rec){var s=await agSeriesInfo(it.series_id);if(s){rs.value=s.recur||'';document.getElementById('agUntil').value=s.recur_until||'';}}
   agRecurChange();
+  agShowAnalysis(rec?null:it);
   document.getElementById('agDelBtn').style.display='';
   document.getElementById('agModal').classList.add('open');
+}
+// ---- Analyse bij een taak van de Campagne-assistent (details, migratie 041; alleen team) ----
+function agHasAnalysis(it){return !!(it&&it.details&&typeof it.details==='object'&&it.details.bron==='assistent');}
+var AN_LBL={kosten_per_lead:'Kosten per lead',kosten_per_lead_ervoor:'Per lead, periode ervoor',besteed:'Besteed',leads:'Leads',klikken:'Klikken',paginabezoeken:'Paginabezoeken',frequentie:'Frequentie',unieke_ctr:'Unieke CTR',cpm:'Per 1000 vertoningen',deze_periode:'Deze periode',periode_ervoor:'Periode ervoor',verschil:'Verschil',engagement:'Engagement',posts:'Posts',niet_volgers:'Niet-volgers',volgers:'Volgers'};
+function anLbl(k){if(AN_LBL[k])return AN_LBL[k];var t=String(k).replace(/_/g,' ');return t.charAt(0).toUpperCase()+t.slice(1);}
+function anDate(ymd){var m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd||''));if(!m)return '';var mn=['januari','februari','maart','april','mei','juni','juli','augustus','september','oktober','november','december'];return Number(m[3])+' '+mn[Number(m[2])-1];}
+function anWhen(iso){try{var d=new Date(iso);if(isNaN(d.getTime()))return '';return d.toLocaleDateString('nl-NL',{day:'numeric',month:'long',year:'numeric',timeZone:'Europe/Amsterdam'})+' om '+d.toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Amsterdam'});}catch(e){return '';}}
+function agShowAnalysis(it){
+  var box=document.getElementById('agAnalysis'), has=agHasAnalysis(it);
+  // Bij een taak van de assistent vervallen de link en het herhalen (verzoek eigenaar).
+  document.getElementById('agUrlWrap').style.display=has?'none':'';
+  document.getElementById('agRecurRow').style.display=has?'none':'';
+  if(!has){box.style.display='none';box.innerHTML='';return;}
+  var d=it.details, hoog=d.niveau==='hoog';
+  var meta=[];
+  var w=anWhen(d.gevonden); meta.push('Gevonden door de Campagne-assistent'+(w?' op '+esc(w):''));
+  if(d.campagne)meta.push('campagne '+esc(d.campagne));
+  if(d.advertentie)meta.push('advertentie '+esc(d.advertentie));
+  if(d.periode&&d.periode.dagen)meta.push('afgelopen '+esc(String(d.periode.dagen))+' dagen'+(d.periode.since&&d.periode.until?' ('+esc(anDate(d.periode.since))+' t/m '+esc(anDate(d.periode.until))+')':''));
+  var h='<div class="an-box'+(hoog?' hoog':'')+'"><div class="an-title">Analyse <span class="an-chip'+(hoog?' hoog':'')+'">'+(hoog?'Direct doen':'Aandacht')+'</span></div>'+
+    '<div class="an-meta">'+meta.join(' &middot; ')+'</div>';
+  if(d.uitleg)h+='<div class="an-h">Wat is er aan de hand</div><div class="an-p">'+esc(d.uitleg)+'</div>';
+  var cj=d.cijfers&&typeof d.cijfers==='object'?Object.keys(d.cijfers):[];
+  if(cj.length)h+='<div class="an-h">De cijfers</div><div class="an-nums">'+cj.map(function(k){return '<div class="an-num"><div class="k">'+esc(anLbl(k))+'</div><div class="v">'+esc(String(d.cijfers[k]))+'</div></div>';}).join('')+'</div>';
+  if(Array.isArray(d.posts)&&d.posts.length)h+='<div class="an-h">Posts</div><div class="an-p">'+d.posts.map(function(p){return '<div>'+esc(p.titel||'')+(p.wanneer?' <span style="color:var(--muted)">('+esc(p.wanneer)+')</span>':'')+(p.extra?'<div style="font-size:12.5px;color:var(--muted)">'+esc(p.extra)+'</div>':'')+'</div>';}).join('')+'</div>';
+  if(d.actie)h+='<div class="an-h">Wat moet je doen</div><div class="an-p">'+esc(d.actie)+'</div>';
+  if(Array.isArray(d.controle)&&d.controle.length)h+='<div class="an-h">Controleer</div><div class="an-ctl">'+d.controle.map(function(c,i){return '<label class="'+(c&&c.ok?'ok':'')+'"><input type="checkbox" '+(c&&c.ok?'checked':'')+' onchange="agCheck('+i+',this)"><span>'+esc((c&&c.t)||'')+'</span></label>';}).join('')+'</div>';
+  h+='</div>';
+  box.innerHTML=h; box.style.display='';
+}
+async function agCheck(i,el){
+  var it=AG.edit; if(!agHasAnalysis(it)||!Array.isArray(it.details.controle)||!it.details.controle[i])return;
+  var ok=!!el.checked; el.disabled=true; hideMsg('agMsg');
+  try{
+    await agReq('POST','/api/mkt/agenda/items/'+encodeURIComponent(it.id)+'/check',{index:i,ok:ok});
+    it.details.controle[i].ok=ok;
+    el.parentNode.className=ok?'ok':'';
+  }catch(e){el.checked=!ok;showMsg('agMsg',false,e.message||'Afvinken mislukt.');}
+  el.disabled=false;
 }
 function agCloseModal(){document.getElementById('agModal').classList.remove('open');AG.edit=null;}
 function agScope(){var v='one';Array.prototype.forEach.call(document.querySelectorAll('input[name="agScope"]'),function(r){if(r.checked)v=r.value;});return v;}
