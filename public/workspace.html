@@ -5843,20 +5843,41 @@ function renderVisuals(){
       visIcon(kind)+
       '<div style="position:absolute;left:6px;bottom:6px;right:6px;display:flex"><span style="background:rgba(0,0,0,.68);color:#fff;font-size:10.5px;font-weight:700;padding:3px 7px;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+(p.auto_publish?'Automatisch ':'Gepland ')+esc(visFmtDate(p.scheduled_at))+'</span></div></div>';
   }).join('');
-  var real=media.map(function(m){
+  var realTile=function(m){
     var kind=(m.media_type==='VIDEO'||m.product==='REELS')?'reel':(m.media_type==='CAROUSEL_ALBUM'?'carrousel':'');
-    return '<div onclick="visOpen(\'m\',\''+escJs(m.id)+'\')" style="position:relative;aspect-ratio:3/4;background:#111 center/cover no-repeat url(\''+escJs(m.thumb||'')+'\');cursor:pointer">'+visIcon(kind)+'</div>';
-  }).join('');
+    return '<div onclick="visOpen(\'m\',\''+escJs(m.id)+'\')" title="'+(m.pinned?'Vastgezet bovenaan het profiel. ':'')+'Al geplaatst op Instagram: deze post kun je niet verschuiven (Instagram staat dat niet toe)." style="position:relative;aspect-ratio:3/4;background:#111 center/cover no-repeat url(\''+escJs(m.thumb||'')+'\');cursor:pointer">'+visIcon(kind)+(m.pinned?visPinIcon():'')+'</div>';
+  };
+  // Volgorde zoals op het profiel: vastgezette posts, dan de geplande posts, dan de rest.
+  var pinnedTiles=media.filter(function(m){return m.pinned;}).map(realTile).join('');
+  var real=media.filter(function(m){return !m.pinned;}).map(realTile).join('');
+  var nPinned=media.filter(function(m){return m.pinned;}).length;
   var und=visUndated();
   var info='<div style="font-size:12.5px;color:var(--muted);margin:14px 0 8px;line-height:1.5">'+
-    (planned.length?('<b style="color:var(--text)">'+planned.length+' geplande post'+(planned.length===1?'':'s')+'</b> staan bovenaan, zoals ze straks op Instagram komen.'+(canEditContent()?' Sleep een geplande post op een andere om hun datums te wisselen.':'')):'Er zijn nog geen geplande posts met beeld en datum.')+
+    (planned.length?('<b style="color:var(--text)">'+planned.length+' geplande post'+(planned.length===1?'':'s')+'</b> staan bovenaan'+(nPinned?' (onder de vastgezette posts)':'')+', zoals ze straks op Instagram komen.'+(canEditContent()?' Sleep een geplande post op een andere om hun datums te wisselen. Posts die al op Instagram staan, kun je niet verschuiven.':'')):'Er zijn nog geen geplande posts met beeld en datum.')+
     (und?(' '+und+' post'+(und===1?'':'s')+' met beeld '+(und===1?'heeft':'hebben')+' nog geen datum en '+(und===1?'staat':'staan')+' er niet in.'):'')+
-    ' Stories en posts alleen voor Facebook staan niet in het raster.</div>';
+    ' Stories en posts alleen voor Facebook staan niet in het raster.'+
+    (pr.hidden_reels?(' '+pr.hidden_reels+' Reel'+(pr.hidden_reels===1?' staat':'s staan')+' alleen in het Reels-tabblad (bijvoorbeeld proefreels) en '+(pr.hidden_reels===1?'staat':'staan')+' daarom niet in het raster.'):'')+
+    ((pr.pinned_available&&canEditContent())?(' Vastgezette posts zet je bovenaan via een klik op de post, net als op Instagram.'):'')+'</div>';
   var msg=VIS.msg?('<div id="visMsg" style="font-size:13px;margin-bottom:8px;color:'+(VIS.msgOk?'var(--ok)':'var(--err)')+'">'+esc(VIS.msg)+'</div>'):'';
   return '<div class="card" style="max-width:640px;margin:0 auto;padding:20px">'+head+info+msg+
-    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px">'+tiles+real+'</div>'+
+    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px">'+pinnedTiles+tiles+real+'</div>'+
     ((pr.errors&&pr.errors.media)?('<div style="font-size:12px;color:var(--muted);margin-top:8px">De echte posts konden niet worden opgehaald.</div>'):'')+
   '</div>';
+}
+function visPinIcon(){return '<svg width="16" height="16" viewBox="0 0 24 24" fill="#fff" style="position:absolute;top:7px;left:7px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.7))"><path d="M16 3l5 5-3 1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4z"/></svg>';}
+// Vastzetten of losmaken (migratie 043). Nieuwste vastgezette post komt vooraan, zoals op Instagram.
+async function visTogglePin(id){
+  if(!CURRENT_CLIENT||!VIS.profile)return;
+  var cur=(VIS.profile.media||[]).filter(function(m){return m.pinned;}).map(function(m){return String(m.id);});
+  var next=cur.indexOf(String(id))>=0?cur.filter(function(x){return x!==String(id);}):[String(id)].concat(cur);
+  if(next.length>3){alert('Je kunt hoogstens 3 posts vastzetten, net als op Instagram. Maak eerst een andere post los.');return;}
+  try{
+    var r=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/ig-pinned',{method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({media_ids:next})});
+    var d=await r.json().catch(function(){return {};});
+    if(!r.ok||!d.success){alert((d&&d.error)||'Opslaan is niet gelukt.');return;}
+  }catch(e){alert('Geen verbinding.');return;}
+  var ov=document.getElementById('visOverlay'); if(ov)ov.remove();
+  VIS.profile=null; VIS.msg=''; renderContentView();
 }
 function visDragStart(e,id){VIS.drag=id;try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(id));}catch(_){}}
 function visDragOver(e){if(VIS.drag==null)return;e.preventDefault();e.currentTarget.style.outline='3px solid var(--accent)';}
@@ -5880,7 +5901,7 @@ async function visDrop(e,targetId){
 }
 var VIS_OPEN={items:[],i:0};
 function visOpen(kind,id){
-  var title='',cap='',when='',link='',items=[],postId=null;
+  var title='',cap='',when='',link='',items=[],postId=null,pinBtn='';
   if(kind==='p'){
     var p=_CONTENT_POSTS.filter(function(x){return String(x.id)===String(id);})[0]; if(!p)return;
     items=visMedia(p); cap=p.body||p.title||''; when=(p.auto_publish?'Wordt automatisch geplaatst op ':'Gepland op ')+visFmtDate(p.scheduled_at); postId=p.id; title=p.title||'';
@@ -5888,6 +5909,12 @@ function visOpen(kind,id){
     var m=((VIS.profile&&VIS.profile.media)||[]).filter(function(x){return String(x.id)===String(id);})[0]; if(!m)return;
     items=[{url:(m.media_type==='VIDEO'?m.media_url:(m.media_url||m.thumb)),type:(m.media_type==='VIDEO'?'video':'image'),poster:m.thumb}];
     cap=m.caption||''; when=m.timestamp?('Geplaatst op '+visFmtDate(m.timestamp)):''; link=m.permalink||'';
+    if(VIS.profile&&VIS.profile.pinned_available&&canEditContent()){
+      var nPin=(VIS.profile.media||[]).filter(function(x){return x.pinned;}).length;
+      if(m.pinned)pinBtn='<button class="btn btn-ghost" style="padding:7px 12px;font-size:12.5px" onclick="visTogglePin(\''+escJs(m.id)+'\')">Niet meer vastzetten</button>';
+      else if(nPin<3)pinBtn='<button class="btn btn-ghost" style="padding:7px 12px;font-size:12.5px" onclick="visTogglePin(\''+escJs(m.id)+'\')" title="Staat deze post op Instagram vastgezet bovenaan het profiel? Zet hem hier ook vast.">Vastzetten bovenaan</button>';
+      else pinBtn='<span style="font-size:12px;color:var(--muted);align-self:center">Er staan al 3 posts vast.</span>';
+    }
   }
   VIS_OPEN={items:items,i:0};
   var acc=(VIS.profile&&VIS.profile.account)||{};
@@ -5904,7 +5931,7 @@ function visOpen(kind,id){
       (cap?('<div style="font-size:13.5px;white-space:pre-wrap;line-height:1.45">'+(acc.username?('<b>'+esc(acc.username)+'</b> '):'')+esc(cap)+'</div>'):'<div style="font-size:13px;color:var(--muted)">Nog geen caption.</div>')+
       (when?('<div style="font-size:12px;color:var(--muted);margin-top:8px">'+esc(when)+'</div>'):'')+
       '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">'+
-        (link?('<a class="btn btn-ghost" href="'+esc(link)+'" target="_blank" rel="noopener" style="padding:7px 12px;font-size:12.5px">Bekijk op Instagram</a>'):'')+
+        (link?('<a class="btn btn-ghost" href="'+esc(link)+'" target="_blank" rel="noopener" style="padding:7px 12px;font-size:12.5px">Bekijk op Instagram</a>'):'')+pinBtn+
         (postId!=null?('<button class="btn btn-ghost" style="padding:7px 12px;font-size:12.5px" onclick="document.getElementById(\'visOverlay\').remove();openEditPost('+postId+')">Post openen</button>'):'')+
       '</div></div></div>';
   document.body.appendChild(ov);

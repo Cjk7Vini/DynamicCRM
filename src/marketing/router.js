@@ -10690,6 +10690,37 @@ router.get('/api/mkt/cron/campaign-agent', async (req, res) => {
 // Verslepen in Visuals wisselt de datums van twee geplande posts (swap-dates). Uit: MKT_VISUALS=0.
 // =======================================================================
 function visualsOn() { return process.env.MKT_VISUALS !== '0'; }
+const VIS_PIN_MAX = 3;
+let _hasIgPinned = false;
+async function igPinnedAvailable() {
+  if (process.env.MKT_VIS_PINNED === '0') return false;
+  if (_hasIgPinned) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema='marketing' AND table_name='clients' AND column_name='ig_pinned_media'"
+    )).rows);
+    _hasIgPinned = r.length > 0;
+  } catch (_) { /* kolom onbekend */ }
+  return _hasIgPinned;
+}
+// Instagram-route voor Visuals (zelfde keuze als de rapportage). Klant-login: alleen het eigen
+// Instagram van de klant, nooit het werkplek-Instagram. null = niet gekoppeld.
+async function visIgRoute(req, wsId, clientId) {
+  const creds = await resolveClientMeta(wsId, clientId);
+  if (mktClientLocked(req)) creds.igUserId = creds.clientIgUserId || null;
+  if (!((creds.token && creds.igUserId) || creds.igLoginToken)) return null;
+  const route = await pickIgRoute(creds);
+  if (!route.tok || !route.uid) return null;
+  return route;
+}
+function visMediaOut(p) {
+  return {
+    id: String(p.id), caption: String(p.caption || '').slice(0, 2200), media_type: p.media_type || null,
+    product: p.media_product_type || null, timestamp: p.timestamp || null, permalink: p.permalink || null,
+    media_url: p.media_url || null, thumb: p.thumbnail_url || p.media_url || null,
+    in_feed: p.is_shared_to_feed === false ? false : (p.is_shared_to_feed === true ? true : null),
+  };
+}
 router.get('/api/mkt/clients/:clientId/ig-profile', requireMkt, async (req, res) => {
   try {
     if (!visualsOn()) return res.json({ success: true, configured: false, off: true });
@@ -10697,14 +10728,8 @@ router.get('/api/mkt/clients/:clientId/ig-profile', requireMkt, async (req, res)
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
-    const creds = await resolveClientMeta(wsId, okClient);
-    if (mktClientLocked(req)) {
-      // Klant-login: geen werkplek-Instagram als terugval.
-      creds.igUserId = creds.clientIgUserId || null;
-    }
-    if (!((creds.token && creds.igUserId) || creds.igLoginToken)) return res.json({ success: true, configured: false });
-    const route = await pickIgRoute(creds);
-    if (!route.tok || !route.uid) return res.json({ success: true, configured: false });
+    const route = await visIgRoute(req, wsId, okClient);
+    if (!route) return res.json({ success: true, configured: false });
     const out = { success: true, configured: true, account: null, media: [], errors: {} };
     const baseFields = 'username,name,profile_picture_url,followers_count,follows_count,media_count';
     try {
@@ -10717,16 +10742,91 @@ router.get('/api/mkt/clients/:clientId/ig-profile', requireMkt, async (req, res)
       };
     } catch (e) { out.errors.account = e.message; }
     try {
-      const m = await route.get(`${route.uid}/media`, {
-        fields: 'id,caption,media_type,media_product_type,timestamp,permalink,media_url,thumbnail_url', limit: '24', access_token: route.tok,
-      });
-      out.media = (m.data || []).map((p) => ({
-        id: String(p.id), caption: String(p.caption || '').slice(0, 2200), media_type: p.media_type || null,
-        product: p.media_product_type || null, timestamp: p.timestamp || null, permalink: p.permalink || null,
-        media_url: p.media_url || null, thumb: p.thumbnail_url || p.media_url || null,
-      }));
+      // Reels die alleen in het Reels-tabblad staan (is_shared_to_feed false, bijv. proefreels) staan
+      // niet in het raster van het profiel: weglaten. Kent Instagram het veld niet, dan zonder.
+      const baseM = 'id,caption,media_type,media_product_type,timestamp,permalink,media_url,thumbnail_url';
+      let m;
+      try { m = await route.get(`${route.uid}/media`, { fields: baseM + ',is_shared_to_feed', limit: '30', access_token: route.tok }); }
+      catch (_) { m = await route.get(`${route.uid}/media`, { fields: baseM, limit: '30', access_token: route.tok }); }
+      const all = (m.data || []).map(visMediaOut);
+      const filterOn = process.env.MKT_VIS_FEED_FILTER !== '0';
+      const inFeed = all.filter((p) => !(filterOn && p.in_feed === false));
+      out.hidden_reels = all.length - inFeed.length;
+      out.media = inFeed;
     } catch (e) { out.errors.media = e.message; }
+    // Vastgezette posts (migratie 043): Instagram geeft niet door welke posts vastgezet zijn, dus het
+    // team geeft ze zelf aan. Ze staan bovenaan, net als op het profiel. Alleen posts van dit account.
+    if (await igPinnedAvailable()) {
+      out.pinned_available = true;
+      let ids = [];
+      try {
+        const row = await withReadConnection(async (c) => (await c.query(
+          'SELECT ig_pinned_media FROM marketing.clients WHERE id=$1 AND workspace_id=$2', [okClient, wsId]
+        )).rows[0]);
+        ids = Array.isArray(row && row.ig_pinned_media) ? row.ig_pinned_media.map(String).slice(0, VIS_PIN_MAX) : [];
+      } catch (_) { ids = []; }
+      const pinned = [];
+      for (const id of ids) {
+        let p = out.media.find((x) => x.id === id);
+        if (!p) {
+          // Oudere vastgezette post: los ophalen en controleren dat hij van dit account is.
+          try {
+            const f1 = 'id,caption,media_type,media_product_type,timestamp,permalink,media_url,thumbnail_url,username';
+            let one;
+            try { one = await route.get(`${id}`, { fields: f1 + ',is_shared_to_feed', access_token: route.tok }); }
+            catch (_) { one = await route.get(`${id}`, { fields: f1, access_token: route.tok }); }
+            const own = out.account && out.account.username && String(one.username || '').toLowerCase() === String(out.account.username).toLowerCase();
+            const feedOk = !(process.env.MKT_VIS_FEED_FILTER !== '0' && one.is_shared_to_feed === false);
+            if (own && feedOk) p = visMediaOut(one);
+          } catch (_) { p = null; }
+        }
+        if (p) pinned.push({ ...p, pinned: true });
+      }
+      const pinIds = new Set(pinned.map((p) => p.id));
+      out.media = pinned.concat(out.media.filter((p) => !pinIds.has(p.id)));
+    }
+    out.media = out.media.slice(0, 24 + VIS_PIN_MAX);
     res.json(out);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Vastgezette posts opslaan (Visuals). Max 3, alleen posts van het Instagram-account van deze klant.
+router.put('/api/mkt/clients/:clientId/ig-pinned', requireMkt, async (req, res) => {
+  try {
+    if (!visualsOn()) return res.status(403).json({ error: 'Visuals staat uit' });
+    if (!mktMayEditContent(req, req.params.clientId)) return res.status(403).json({ error: 'Geen rechten om content te beheren' });
+    if (!(await igPinnedAvailable())) return res.status(503).json({ error: 'Nog niet beschikbaar (migratie 043).' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const raw = Array.isArray(req.body && req.body.media_ids) ? req.body.media_ids : null;
+    if (!raw) return res.status(400).json({ error: 'Geen posts opgegeven' });
+    const ids = [];
+    for (const v of raw) {
+      const s = String(v || '').trim();
+      if (!/^[0-9]{1,30}$/.test(s)) return res.status(400).json({ error: 'Ongeldige post' });
+      if (!ids.includes(s)) ids.push(s);
+    }
+    if (ids.length > VIS_PIN_MAX) return res.status(400).json({ error: 'Je kunt hoogstens ' + VIS_PIN_MAX + ' posts vastzetten, net als op Instagram.' });
+    if (ids.length) {
+      const route = await visIgRoute(req, wsId, okClient);
+      if (!route) return res.status(400).json({ error: 'Instagram is niet gekoppeld voor deze klant.' });
+      let me;
+      try { me = await route.get(`${route.uid}`, { fields: 'username', access_token: route.tok }); }
+      catch (e) { return res.status(502).json({ error: 'Instagram gaf geen antwoord. Probeer het later opnieuw.' }); }
+      const uname = String((me && me.username) || '').toLowerCase();
+      for (const id of ids) {
+        let one = null;
+        try { one = await route.get(`${id}`, { fields: 'username', access_token: route.tok }); }
+        catch (_) { return res.status(400).json({ error: 'Instagram gaf deze post niet terug. Kies een post van het Instagram-account van deze klant, of probeer het later opnieuw.' }); }
+        if (!uname || !one || String(one.username || '').toLowerCase() !== uname) {
+          return res.status(400).json({ error: 'Deze post hoort niet bij het Instagram-account van deze klant.' });
+        }
+      }
+    }
+    await withWriteConnection(async (c) => c.query(
+      'UPDATE marketing.clients SET ig_pinned_media=$1 WHERE id=$2 AND workspace_id=$3', [ids, okClient, wsId]
+    ));
+    res.json({ success: true, media_ids: ids });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // Datums van twee geplande posts van dezelfde klant omwisselen (Visuals, slepen). In één transactie.
