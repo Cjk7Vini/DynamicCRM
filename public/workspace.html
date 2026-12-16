@@ -5942,11 +5942,17 @@ async function colDropOn(e,el){
   document.querySelectorAll('.kcol').forEach(function(c){c.style.boxShadow='';c.style.outline='';});
   var toId=el&&el.getAttribute('data-colid');
   if(from==null||!toId||String(toId)===String(from)||_COL_BUSY||!BOARD_COLS)return;
+  var side=colDropSide(e,el);
+  // De vaste kolom "Gepost" (geen echte kolom): eerst een echte kolom van maken, dan verplaatsen.
+  if(String(from)==='gepost'||String(toId)==='gepost'){
+    var nid=await materializePostedCol(); if(nid==null)return;
+    if(String(from)==='gepost')from=nid; else toId=String(nid);
+  }
   var order=BOARD_COLS.map(function(c){return c.id;});
   var fi=order.map(String).indexOf(String(from)); if(fi<0)return;
   order.splice(fi,1);
   var ti=order.map(String).indexOf(String(toId)); if(ti<0)return;
-  if(colDropSide(e,el)==='after')ti++;
+  if(side==='after')ti++;
   order.splice(ti,0,from);
   _COL_BUSY=true;
   try{
@@ -6025,6 +6031,31 @@ async function deleteBoardColumn(id){
     :'Deze kolom verwijderen? Posts in deze kolom blijven bestaan en verschijnen in de eerste kolom.';
   if(!confirm(msgTxt))return;
   try{var r=await fetch('/api/mkt/columns/'+id,{method:'DELETE',credentials:'include'});var d=await r.json();if(r.ok&&d.success){await loadBoardColumns();renderContentView();}else{alert((d&&d.error)||'Kon kolom niet verwijderen.');}}catch(e){alert('Netwerkfout.');}
+}
+// De vaste kolom "Gepost" verschijnt als het bord geen kolom Geplaatst, Gepubliceerd of Gepost heeft.
+// Die kon niet verschoven worden (december 2026, Wendy). Wie hem verschuift of bewerkt, krijgt een
+// echte kolom "Gepost" op dit bord (per klant met migratie 037); geplaatste posts staan daar dan in
+// (zelfde herkenning op naam), en hij werkt verder als elke andere kolom.
+var _POSTED_COL_BUSY=false;
+async function materializePostedCol(){
+  if(_POSTED_COL_BUSY)return null;
+  _POSTED_COL_BUSY=true;
+  try{
+    var r=await fetch('/api/mkt/columns',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({label:'Gepost',color:'#16a34a',client_id:CURRENT_CLIENT?CURRENT_CLIENT.id:null})});
+    var d=await r.json().catch(function(){return {};});
+    if(!r.ok||!d.success||!d.column||d.column.id==null){alert((d&&d.error)||'De kolom Gepost kon niet worden aangemaakt.');return null;}
+    await loadBoardColumns();
+    return d.column.id;
+  }catch(e){alert('Netwerkfout.');return null;}
+  finally{_POSTED_COL_BUSY=false;}
+}
+async function postedColMove(dir){
+  var id=await materializePostedCol(); if(id==null)return;
+  if(dir)await moveBoardColumn(id,dir); else renderContentView();
+}
+async function postedColEdit(){
+  var id=await materializePostedCol(); if(id==null)return;
+  renderContentView(); openColumnEdit(id);
 }
 async function moveBoardColumn(id,dir){
   if(id==null||!BOARD_COLS)return;
@@ -6399,7 +6430,14 @@ function renderBoard(posts){
     items=boardSort(items);
     var cards=items.map(function(p){return boardCard(p,canManage,key);}).join('')||'<div style="font-size:12px;color:var(--muted);padding:6px 2px">Leeg</div>';
     var ctrls='';
-    if(canEditCols){
+    var colDrag=canEditCols&&(c.id!=null||c.virtual), colRef=c.virtual?'\'gepost\'':c.id;
+    if(canEditCols&&c.virtual){
+      // Vaste kolom "Gepost": verschuiven of bewerken maakt er een echte kolom van; verwijderen kan niet.
+      ctrls='<span style="display:inline-flex;gap:2px;margin-left:6px">'+
+        '<button class="icon-btn" title="Naar links" onclick="postedColMove(-1)" style="width:22px;height:22px;font-size:12px">&larr;</button>'+
+        '<button class="icon-btn" title="Bewerken" onclick="postedColEdit()" style="width:22px;height:22px;font-size:11px">&#9998;</button>'+
+      '</span>';
+    } else if(canEditCols){
       ctrls='<span style="display:inline-flex;gap:2px;margin-left:6px">'+
         '<button class="icon-btn" title="Naar links" onclick="moveBoardColumn('+c.id+',-1)" style="width:22px;height:22px;font-size:12px">&larr;</button>'+
         '<button class="icon-btn" title="Naar rechts" onclick="moveBoardColumn('+c.id+',1)" style="width:22px;height:22px;font-size:12px">&rarr;</button>'+
@@ -6407,8 +6445,8 @@ function renderBoard(posts){
         '<button class="icon-btn del" title="Verwijderen" onclick="deleteBoardColumn('+c.id+')" style="width:22px;height:22px;font-size:12px">&times;</button>'+
       '</span>';
     }
-    return '<div class="kcol" data-status="'+esc(key)+'"'+(canEditCols&&c.id!=null?(' data-colid="'+c.id+'"'):'')+' '+(canManage?'ondragover="kanbanOver(event)" ondragleave="kanbanLeave(event)" ondrop="kanbanDrop(event,\''+escJs(key)+'\')"':'')+' style="min-width:250px;width:250px;flex:0 0 auto;background:'+colTint(c.color,.16,'rgba(16,52,61,.5)')+';border:1px solid '+colTint(c.color,.55,'rgba(90,185,200,.18)')+';border-radius:12px;padding:10px">'+
-      '<div'+((canEditCols&&c.id!=null)?(' draggable="true" ondragstart="colDragStart(event,'+c.id+')" ondragend="colDragEnd()" title="Sleep om de kolom te verplaatsen"'):'')+' style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:700;margin-bottom:10px'+((canEditCols&&c.id!=null)?';cursor:grab':'')+'"><span style="display:flex;align-items:center;flex-wrap:wrap">'+(c.color?('<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:'+esc(c.color)+';margin-right:7px;flex:none"></span>'):'')+esc(label)+ctrls+'</span><span style="color:var(--muted);font-weight:600">'+items.length+'</span></div>'+cards+((canManage&&!c.virtual)?quickAddHtml(key):'')+'</div>';
+    return '<div class="kcol" data-status="'+esc(key)+'"'+(colDrag?(' data-colid="'+(c.virtual?'gepost':c.id)+'"'):'')+' '+(canManage?'ondragover="kanbanOver(event)" ondragleave="kanbanLeave(event)" ondrop="kanbanDrop(event,\''+escJs(key)+'\')"':'')+' style="min-width:250px;width:250px;flex:0 0 auto;background:'+colTint(c.color,.16,'rgba(16,52,61,.5)')+';border:1px solid '+colTint(c.color,.55,'rgba(90,185,200,.18)')+';border-radius:12px;padding:10px">'+
+      '<div'+(colDrag?(' draggable="true" ondragstart="colDragStart(event,'+colRef+')" ondragend="colDragEnd()" title="Sleep om de kolom te verplaatsen"'):'')+' style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:700;margin-bottom:10px'+(colDrag?';cursor:grab':'')+'"><span style="display:flex;align-items:center;flex-wrap:wrap">'+(c.color?('<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:'+esc(c.color)+';margin-right:7px;flex:none"></span>'):'')+esc(label)+ctrls+'</span><span style="color:var(--muted);font-weight:600">'+items.length+'</span></div>'+cards+((canManage&&!c.virtual)?quickAddHtml(key):'')+'</div>';
   }).join('')+
   (canEditCols?('<div style="min-width:150px;flex:0 0 auto"><button class="btn btn-ghost" style="padding:8px 12px;font-size:12.5px;width:100%" onclick="openColumnEdit(null)">+ Kolom</button></div>'):'')+
   '</div>';
