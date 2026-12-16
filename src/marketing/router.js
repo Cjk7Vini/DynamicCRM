@@ -2721,13 +2721,28 @@ const AG_COLS = `ci.id, ci.kind, ci.client_id, ci.title, ci.url, ci.done, ci.cre
 const AG_FROM_BASE = `FROM marketing.client_items ci
   LEFT JOIN marketing.accounts ac ON ac.id = ci.assignee_account_id
   LEFT JOIN marketing.clients cl ON cl.id = ci.client_id`;
-// Kolommen en joins, met of zonder categorieën (migratie 031).
-function agSql(cats) {
+// Kolommen en joins, met of zonder categorieën (migratie 031) en de analyse van de assistent (migratie 041).
+function agSql(cats, det) {
+  const dc = det ? ', ci.details' : '';
   return cats
-    ? { cols: AG_COLS + `, ci.category_id, cat.name AS category_name, cat.color AS category_color`,
+    ? { cols: AG_COLS + `, ci.category_id, cat.name AS category_name, cat.color AS category_color` + dc,
         from: AG_FROM_BASE + `
   LEFT JOIN marketing.agenda_categories cat ON cat.id = ci.category_id AND cat.workspace_id = ci.workspace_id` }
-    : { cols: AG_COLS, from: AG_FROM_BASE };
+    : { cols: AG_COLS + dc, from: AG_FROM_BASE };
+}
+// Analyse bij een taak van de Campagne-assistent (migratie 041, client_items.details). Alleen voor
+// het team; een klant-login krijgt de analyse niet mee. Uit: MKT_TASK_DETAILS=0.
+let _itemDetailsOk = false;
+async function itemDetailsAvailable() {
+  if (process.env.MKT_TASK_DETAILS === '0') return false;
+  if (_itemDetailsOk) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema='marketing' AND table_name='client_items' AND column_name='details'"
+    )).rows);
+    _itemDetailsOk = r.length > 0;
+  } catch (_) { /* kolom onbekend: zonder analyse */ }
+  return _itemDetailsOk;
 }
 // Filter: klant ('all' | 'intern' | id) en "alleen mijn taken".
 async function agFilter(req, q) {
@@ -2737,7 +2752,7 @@ async function agFilter(req, q) {
   if (mktClientLocked(req)) {
     const own = await clientInWorkspace(mktLockedClientId(req), wsId);
     if (!own) return { error: 'Klant niet gevonden' };
-    f.client = own;
+    f.client = own; f.locked = true;
     if (String(q.mine || '') === '1' && req.session.mkt.accountId) f.mine = req.session.mkt.accountId;
     return f;
   }
@@ -2773,7 +2788,8 @@ function agVirtual(s, d) {
 // Taken + herhalingen in [from, to], plus achterstallig en ongepland.
 async function agBuild(f, from, to, opts = {}) {
   const today = agToday();
-  const { cols: AG_C, from: AG_F } = agSql(await agCatsAvailable());
+  const det = !f.locked && !opts.noDetails && await itemDetailsAvailable();
+  const { cols: AG_C, from: AG_F } = agSql(await agCatsAvailable(), det);
   return withReadConnection(async (c) => {
     const p1 = [f.wsId];
     const w1 = agWhere(f, p1);
@@ -2897,7 +2913,7 @@ router.get('/api/mkt/agenda/today', requireMkt, async (req, res) => {
     // Een teamlid ziet de eigen taken en de taken die nog van niemand zijn; de platform-admin alles.
     if (req.session.mkt.accountId) f.meOrOpen = req.session.mkt.accountId;
     const today = agToday();
-    const data = await agBuild(f, today, today, { withOverdue: true });
+    const data = await agBuild(f, today, today, { withOverdue: true, noDetails: true });
     res.json({ success: true, available: true, today, pinned_client_id: pinned, items: data.items, overdue: data.overdue || [] });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -3009,6 +3025,27 @@ router.patch('/api/mkt/agenda/items/:id', requireMkt, async (req, res) => {
     await withWriteConnection(async (c) => c.query(
       `UPDATE marketing.client_items SET ${sets.join(', ')} WHERE id=$${vals.length - 1} AND workspace_id=$${vals.length}`, vals
     ));
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Een punt uit "Controleer" bij de analyse van de assistent afvinken (alleen team; migratie 041).
+router.post('/api/mkt/agenda/items/:id/check', requireMkt, async (req, res) => {
+  try {
+    if (!agGuard(req, res)) return;
+    if (mktClientLocked(req)) return res.status(404).json({ error: 'Taak niet gevonden' });
+    if (!(await itemDetailsAvailable())) return res.status(503).json({ error: 'Nog niet beschikbaar (migratie 041).' });
+    const b = req.body || {};
+    const idx = Number(b.index);
+    if (!/^\d+$/.test(String(req.params.id)) || !Number.isInteger(idx) || idx < 0 || idx > 20) return res.status(400).json({ error: 'Ongeldig punt' });
+    const wsId = req.session.mkt.workspaceId;
+    const row = await withWriteConnection(async (c) => (await c.query(
+      `UPDATE marketing.client_items
+          SET details = jsonb_set(details, ARRAY['controle', $3::text, 'ok'], to_jsonb($4::boolean))
+        WHERE id=$1 AND workspace_id=$2 AND kind='todo'
+          AND jsonb_typeof(details->'controle') = 'array' AND jsonb_array_length(details->'controle') > $5::int
+        RETURNING id`, [req.params.id, wsId, String(idx), b.ok === true, idx]
+    )).rows[0]);
+    if (!row) return res.status(404).json({ error: 'Taak niet gevonden' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -10396,6 +10433,68 @@ function agentTodoTitle(p) {
       : (first ? (': ' + first + (p.posts.length > 1 ? (' en ' + (p.posts.length - 1) + ' meer') : '')) : ''));
   return ('Assistent: ' + (p.titel || 'Campagne') + extra).slice(0, 480);
 }
+// Vaste lijst "Controleer" per soort punt (het id zonder het Meta-ID erachter).
+const AGENT_CHECKS = {
+  token: ['Kijk bij Koppelingen tot wanneer de koppeling geldig is.', 'Doe opnieuw "Koppel met Facebook" en vink alle pagina\'s, Instagram-accounts en advertentieaccounts aan.', 'Kijk daarna of de cijfers in Rapportage weer laden.'],
+  geen_leads: ['Welke advertentie gaf het meeste geld uit? Kijk bij Campagnebeheer.', 'Doe zelf een testaanvraag via de advertentie.', 'Verschijnt die testaanvraag als lead in Meta en in het dashboard?', 'Gaat de link in de advertentie naar de pagina met het formulier?'],
+  alles_pauze: ['Moet de campagne nog lopen? Zo niet, zet de campagne zelf ook uit.', 'Zo ja: zet een advertentie aan of maak een nieuwe.', 'Is er een advertentie afgekeurd? Kijk in Meta bij de advertenties.'],
+  levert_niet: ['Staan de advertentiesets aan?', 'Is er nog budget, en is de einddatum niet voorbij?', 'Is er een betaalprobleem in het advertentieaccount?', 'Zijn de advertenties goedgekeurd?'],
+  meting: ['Staan er in dezelfde periode wel leads in het dashboard?', 'Doe zelf een testaanvraag en kijk of Meta die als lead telt.', 'Komt het Lead-event binnen bij Gebeurtenissenbeheer in Meta?'],
+  cpl_stijgt: ['Welke advertentie is duurder geworden per lead?', 'Zien mensen de advertenties te vaak (frequentie boven 3,5)?', 'Is het budget of de doelgroep veranderd?', 'Staat er een nieuwe variant klaar om te testen?'],
+  cpl_hoog: ['Welke advertentie kost het meest per lead? Kijk bij Campagnebeheer, onder de advertenties.', 'Zien mensen de advertentie te vaak (frequentie boven 3,5)? Dan raken ze uitgekeken.', 'Werkt het formulier goed op een telefoon? Doe zelf een testaanvraag.', 'Komen de leads ook binnen in het dashboard?'],
+  freq: ['Hoe lang loopt de huidige advertentie al?', 'Staat er een nieuwe advertentie (ander beeld of andere tekst) klaar?', 'Kan de doelgroep groter?'],
+  ctr: ['Valt de eerste zin van de advertentie op?', 'Past het beeld bij de doelgroep, en valt het op tussen andere posts?', 'Is er een variant met een ander beeld om te testen?'],
+  lp: ['Werkt de pagina goed op een telefoon?', 'Is het formulier kort en duidelijk?', 'Past het aanbod op de pagina bij de advertentie?', 'Doe zelf een testaanvraag.'],
+  cpm: ['Is de doelgroep erg klein of erg precies ingesteld?', 'Staan alle plaatsingen aan?', 'Is het een drukke periode met veel adverteerders (bijvoorbeeld rond de feestdagen)?'],
+  afgekeurd: ['Lees in Meta de reden van de afkeuring.', 'Pas tekst of beeld aan, of vraag een nieuwe beoordeling aan.', 'Loopt er nog een andere advertentie in de campagne?'],
+  probleem: ['Open de advertentie in Meta en lees de melding.', 'Los het probleem op en kijk of de advertentie weer loopt.'],
+  ad_geen_leads: ['Hoeveel kosten de leads van de andere advertenties in deze campagne?', 'Zet deze advertentie op pauze als de andere wel leads opleveren.'],
+  ophalen_mislukt: ['Kijk bij Koppelingen of de koppeling nog geldig is.', 'Open de Campagne-assistent in de Ad Machine en kijk of het daar wel lukt.'],
+  niet_klaar: ['Open de posts en lees wat er bij de controle vooraf staat.', 'Is er een beeld of video gekozen?', 'Is de koppeling met Instagram of Facebook nog geldig?'],
+  mislukt: ['Open de post en lees de foutmelding.', 'Staat de post misschien toch online? Kijk op Instagram of Facebook.', 'Plaats hem opnieuw of plan een nieuwe tijd.'],
+  leeg: ['Staan er ideeën op het bord die een datum kunnen krijgen?', 'Plan minimaal 2 posts voor de komende week.', 'Moet de klant nog iets aanleveren, zoals foto\'s of video\'s?'],
+  goedkeuring: ['Herinner de klant aan de goedkeuring.', 'Bespreek of de post zonder goedkeuring mag als de klant niet reageert.'],
+  wijzigingen: ['Lees de feedback van de klant bij de posts.', 'Pas de posts aan en stuur ze opnieuw ter goedkeuring.'],
+  ig_fout: ['Kijk bij Koppelingen of de koppeling nog geldig is.', 'Koppel zo nodig opnieuw.', 'Kijk daarna of de cijfers in Rapportage weer laden.'],
+  trend: ['Welke posts liepen in de periode ervoor goed?', 'Is er minder vaak gepost dan ervoor?', 'Plan een post in de stijl die eerder goed werkte.'],
+  niets_geplaatst: ['Staan er posts klaar op het bord?', 'Plan minimaal 2 posts per week.'],
+  engagement: ['Staat er een vraag of oproep in de teksten?', 'Is de eerste zin sterk genoeg?', 'Worden er genoeg Reels geplaatst?'],
+  niet_volgers: ['Worden er Reels geplaatst met een sterke eerste seconde?', 'Gaan de posts over onderwerpen waar nieuwe mensen naar zoeken?'],
+  volgers: ['Was er een post die minder goed viel?', 'Is er minder of andere content geplaatst dan normaal?'],
+};
+function agentCheckKey(id) {
+  const s = String(id || '');
+  if (s.startsWith('trend_')) return 'trend';
+  // Het langste bekende soort-id waar het id mee begint (bijv. geen_leads_<campagne-ID>).
+  let best = null;
+  for (const k of Object.keys(AGENT_CHECKS)) {
+    if ((s === k || s.startsWith(k + '_')) && (!best || k.length > best.length)) best = k;
+  }
+  return best;
+}
+// De analyse die bij een taak van de agent wordt bewaard (client_items.details). Alleen wat de
+// controles zelf vonden: titel, uitleg, actie, cijfers en posttitels; nooit persoonsgegevens.
+function agentDetails(p, now) {
+  const s = (v, n) => String(v == null ? '' : v).slice(0, n);
+  const cijfers = {};
+  if (p.cijfers && typeof p.cijfers === 'object') {
+    Object.entries(p.cijfers).slice(0, 8).forEach(([k, v]) => { if (v != null && typeof v !== 'object') cijfers[s(k, 40)] = s(v, 40); });
+  }
+  const posts = (Array.isArray(p.posts) ? p.posts : []).slice(0, 5).map((x) => ({
+    titel: s(x && x.titel, 120),
+    wanneer: s(x && x.wanneer, 60),
+    extra: s(x && (x.fout || (Array.isArray(x.redenen) ? x.redenen.join(', ') : x.redenen)), 200),
+  }));
+  const per = p._periode && typeof p._periode === 'object' ? { dagen: Number(p._periode.dagen) || null, since: s(p._periode.since, 10), until: s(p._periode.until, 10) } : null;
+  return {
+    v: 1, bron: 'assistent', deel: p._deel === 'org' ? 'organisch' : 'campagnes',
+    niveau: p.niveau === 'hoog' ? 'hoog' : 'aandacht',
+    titel: s(p.titel, 200), uitleg: s(p.uitleg, 800), actie: s(p.actie, 600),
+    campagne: p.campagne ? s(p.campagne, 160) : null, advertentie: p.advertentie ? s(p.advertentie, 160) : null,
+    cijfers, posts, periode: per, gevonden: (now || new Date()).toISOString(),
+    controle: (AGENT_CHECKS[agentCheckKey(p.id)] || []).map((t) => ({ t, ok: false })),
+  };
+}
 async function runCampaignAgent(cl, opts = {}) {
   const wsId = cl.workspace_id; const clientId = cl.id;
   const result = { klant: cl.name, client_id: clientId, nieuwe_taken: [], overgeslagen: 0, fouten: [] };
@@ -10415,19 +10514,20 @@ async function runCampaignAgent(cl, opts = {}) {
   const fakeReq = { params: { clientId: String(clientId) }, session };
   const punten = [];
   const camp = await runInternal(campaignAssistantHandler, fakeReq, {}, { dagen: 28, ai: false });
-  if (camp.status === 200 && camp.body && Array.isArray(camp.body.punten)) camp.body.punten.forEach((p) => punten.push({ ...p, _deel: 'camp' }));
+  if (camp.status === 200 && camp.body && Array.isArray(camp.body.punten)) camp.body.punten.forEach((p) => punten.push({ ...p, _deel: 'camp', _periode: camp.body.periode || null }));
   else {
     const msg = (camp.body && camp.body.error) || 'onbekende fout';
     result.fouten.push('Campagnes: ' + msg);
-    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De campagnecijfers konden niet worden opgehaald', _deel: 'camp' });
+    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De campagnecijfers konden niet worden opgehaald', uitleg: 'Bij het nakijken kwam deze fout terug: ' + String(msg).slice(0, 300), actie: 'Controleer de koppeling en open daarna de Campagne-assistent in de Ad Machine.', _deel: 'camp' });
   }
   const org = await runInternal(organicAssistantHandler, fakeReq, {}, { dagen: 28, ai: false });
-  if (org.status === 200 && org.body && Array.isArray(org.body.punten)) org.body.punten.forEach((p) => punten.push({ ...p, _deel: 'org' }));
+  if (org.status === 200 && org.body && Array.isArray(org.body.punten)) org.body.punten.forEach((p) => punten.push({ ...p, _deel: 'org', _periode: org.body.periode || null }));
   else {
     const msg = (org.body && org.body.error) || 'onbekende fout';
     result.fouten.push('Organisch: ' + msg);
-    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De organische cijfers konden niet worden opgehaald', _deel: 'org' });
+    punten.push({ id: 'ophalen_mislukt', niveau: 'hoog', titel: 'De organische cijfers konden niet worden opgehaald', uitleg: 'Bij het nakijken kwam deze fout terug: ' + String(msg).slice(0, 300), actie: 'Controleer de koppeling en open daarna de Campagne-assistent in de Ad Machine.', _deel: 'org' });
   }
+  const withDetails = await itemDetailsAvailable();
   const todo = punten.filter((p) => p.niveau === 'hoog' || p.niveau === 'aandacht')
     .sort((a, b) => (a.niveau === b.niveau ? 0 : (a.niveau === 'hoog' ? -1 : 1)));
   for (const p of todo) {
@@ -10450,6 +10550,15 @@ async function runCampaignAgent(cl, opts = {}) {
     await withWriteConnection(async (c) => c.query(
       'INSERT INTO marketing.agent_todos (workspace_id, client_id, signal_key, item_id) VALUES ($1,$2,$3,$4)', [wsId, clientId, key, r.body.id]
     ));
+    // De analyse bij de taak bewaren (migratie 041). Lukt dat niet, dan blijft de taak gewoon staan.
+    if (withDetails) {
+      try {
+        await withWriteConnection(async (c) => c.query(
+          'UPDATE marketing.client_items SET details=$1 WHERE id=$2 AND workspace_id=$3',
+          [JSON.stringify(agentDetails(p, new Date())), r.body.id, wsId]
+        ));
+      } catch (e) { result.fouten.push('Analyse bewaren mislukt (' + title + '): ' + ((e && e.message) || 'fout')); }
+    }
     result.nieuwe_taken.push({ titel: title, prioriteit: p.niveau === 'hoog' ? 'hoog' : 'normaal' });
   }
   result.status = 'klaar';
