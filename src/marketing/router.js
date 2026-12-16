@@ -1259,6 +1259,40 @@ async function contentCommentsAvailable() {
     return r.length > 0;
   } catch (_) { return false; }
 }
+// Nieuwe opmerkingen (migratie 042, marketing.content_comment_reads): per lezer onthouden wanneer
+// hij de opmerkingen van een post voor het laatst zag. Nieuw = van iemand anders, daarna geplaatst.
+// Nooit geopend: alleen opmerkingen vanaf COMMENT_NEW_SINCE tellen als nieuw (anders kleurt het hele
+// bord bij de start rood). Uit: MKT_COMMENT_NEW=0.
+const COMMENT_NEW_SINCE = /^\d{4}-\d{2}-\d{2}$/.test(String(process.env.MKT_COMMENT_NEW_SINCE || '')) ? process.env.MKT_COMMENT_NEW_SINCE : '2026-12-10';
+let _hasCommentReads = false;
+async function commentReadsAvailable() {
+  if (process.env.MKT_COMMENT_NEW === '0') return false;
+  if (_hasCommentReads) return true;
+  try {
+    const r = await withReadConnection(async (c) => (await c.query(
+      "SELECT 1 FROM information_schema.tables WHERE table_schema='marketing' AND table_name='content_comment_reads'"
+    )).rows);
+    _hasCommentReads = r.length > 0;
+  } catch (_) { /* tabel onbekend: zonder melding */ }
+  return _hasCommentReads;
+}
+// Wie leest: een eigen workspace-account, of de platform-admin (dashboard-gebruiker).
+function commentReader(req) {
+  const m = (req.session && req.session.mkt) || {};
+  if (m.accountId) return { key: 'a:' + m.accountId, accountId: Number(m.accountId), email: '' };
+  if (m.platformAdmin && m.userId) return { key: 'u:' + m.userId, accountId: null, email: String(m.email || '') };
+  return null;
+}
+async function markCommentsRead(req, wsId, postId) {
+  const rd = commentReader(req);
+  if (!rd || !(await commentReadsAvailable())) return false;
+  await withWriteConnection(async (c) => c.query(
+    `INSERT INTO marketing.content_comment_reads (reader_key, workspace_id, post_id, last_read_at) VALUES ($1,$2,$3,now())
+     ON CONFLICT (reader_key, post_id) DO UPDATE SET last_read_at = now(), workspace_id = EXCLUDED.workspace_id`,
+    [rd.key, wsId, postId]
+  ));
+  return true;
+}
 let _hasContentBlocks = null;
 async function contentBlocksAvailable() {
   if (_hasContentBlocks === true) return true;
@@ -1836,6 +1870,23 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
     const hasBoth = await publishBothAvailable();
     const hasReelCover = await postReelCoverAvailable();
     const hasSeries = await storySeriesAvailable();
+    const params = filterStatus ? [wsId, okClient, filterStatus] : [wsId, okClient];
+    // Aantal nieuwe opmerkingen voor deze lezer (migratie 042): van iemand anders, na de laatste
+    // keer dat hij de opmerkingen van de post opende (nooit geopend: vanaf COMMENT_NEW_SINCE).
+    let newSql = '';
+    const rd = hasComments ? commentReader(req) : null;
+    if (rd && await commentReadsAvailable()) {
+      params.push(rd.key, rd.accountId, rd.email, COMMENT_NEW_SINCE);
+      const k = params.length - 3;
+      newSql = `(SELECT COUNT(*)::int FROM marketing.content_comments cn
+                  WHERE cn.post_id=p.id AND cn.workspace_id=p.workspace_id
+                    AND cn.created_at > COALESCE((SELECT r.last_read_at FROM marketing.content_comment_reads r
+                                                   WHERE r.reader_key=$${k} AND r.post_id=p.id), $${k + 3}::date::timestamptz)
+                    AND NOT COALESCE(
+                      CASE WHEN $${k + 1}::int IS NOT NULL THEN cn.author_account_id = $${k + 1}::int
+                           ELSE (cn.author_account_id IS NULL AND lower(COALESCE(cn.author_name,'')) = lower($${k + 2}::text)) END, false)
+                ) AS comment_new,`;
+    }
     const rows = await withReadConnection(async (c) => (await c.query(
       `SELECT p.id, p.client_id, p.title, p.body, p.channel, p.status, p.scheduled_at,
               ${hasReelCover ? 'p.reel_cover_asset_id,' : ''}
@@ -1854,6 +1905,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
               ${hasBoardCol ? 'p.board_col,' : ''}
               ${hasCover ? 'p.cover_color,' : ''}
               ${hasComments ? '(SELECT COUNT(*)::int FROM marketing.content_comments cc WHERE cc.post_id=p.id) AS comment_count,' : ''}
+              ${newSql}
               p.asset_id, a.url AS asset_url, a.resource_type AS asset_type, a.filename AS asset_name
          FROM marketing.content_posts p
          LEFT JOIN marketing.assets a ON a.id = p.asset_id
@@ -1861,7 +1913,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
           ${filterStatus ? 'AND p.status=$3' : ''}
           ${clientOnly ? "AND (p.approval <> 'none' OR p.status='published')" : ''}
         ORDER BY p.scheduled_at ASC NULLS LAST, p.created_at DESC`,
-      filterStatus ? [wsId, okClient, filterStatus] : [wsId, okClient]
+      params
     )).rows);
     res.json({ success: true, posts: rows, extras: hasExtras, activity: await postActivityAvailable(), publish_both: hasBoth, reel_cover: hasReelCover, story_series: hasSeries, story_series_max: STORY_SERIES_MAX, posted_in_place: hasBoardCol });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2372,6 +2424,20 @@ router.get('/api/mkt/clients/:clientId/posts/:postId/comments', requireMkt, asyn
     res.json({ success: true, comments: rows, me: req.session.mkt.accountId || null });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+// Opmerkingen van een post zijn bekeken: vanaf nu niet meer "nieuw" voor deze lezer (migratie 042).
+router.post('/api/mkt/clients/:clientId/posts/:postId/comments/read', requireMkt, async (req, res) => {
+  try {
+    if (!mktClientAllowed(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
+    if (!/^\d+$/.test(String(req.params.postId))) return res.status(400).json({ error: 'Ongeldige post' });
+    if (!(await commentReadsAvailable())) return res.json({ success: true, stored: false });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    if (!(await postInClient(req.params.postId, okClient, wsId))) return res.status(404).json({ error: 'Post niet gevonden' });
+    const stored = await markCommentsRead(req, wsId, Number(req.params.postId));
+    res.json({ success: true, stored });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 router.post('/api/mkt/clients/:clientId/posts/:postId/comments', requireMkt, async (req, res) => {
   try {
     if (!mktClientAllowed(req, req.params.clientId)) return res.status(403).json({ error: 'Geen toegang' });
@@ -2389,6 +2455,8 @@ router.post('/api/mkt/clients/:clientId/posts/:postId/comments', requireMkt, asy
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, author_account_id, author_role, author_name, body, created_at, updated_at`,
       [wsId, okClient, req.params.postId, m.accountId || null, m.role || null, m.email || null, body]
     )).rows[0]);
+    // Wie reageert, heeft de eerdere opmerkingen gezien (best-effort).
+    try { await markCommentsRead(req, wsId, Number(req.params.postId)); } catch (_) { /* niet erg */ }
     res.json({ success: true, comment: row });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
