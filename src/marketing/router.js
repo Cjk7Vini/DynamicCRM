@@ -4818,7 +4818,7 @@ async function sendTokenAlertMail(failures, expiring, switched) {
 // klant is ingevuld. Anders blijft alles staan en komt het in de mail. Uit: MKT_TOKEN_AUTO_SWITCH=0.
 function tokenAutoSwitchOn() { return process.env.MKT_TOKEN_AUTO_SWITCH !== '0'; }
 function metaTokenDeadError(msg) { return /\(code 190\b/.test(String(msg || '')); }
-async function switchDeadClientToWorkspace(row) {
+async function switchDeadClientToWorkspace(row, opts = {}) {
   const ws = await withReadConnection(async (c) => (await c.query(
     'SELECT meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [row.workspace_id]
   )).rows[0]);
@@ -4855,6 +4855,8 @@ async function switchDeadClientToWorkspace(row) {
     catch (e) { return { ok: false, reason: 'de werkplek-login heeft geen toegang tot advertentieaccount ' + act + ' (' + ((e && e.message) || 'fout') + ')' }; }
     checks.push('advertentieaccount ' + act);
   }
+  // Alleen kijken (knop "Werkplek-koppeling gebruiken", eerste stap): niets aanpassen.
+  if (opts.dryRun) return { ok: true, checked: checks, dryRun: true };
   // Alleen wegnemen als het token intussen niet veranderd is (bijv. net opnieuw gekoppeld).
   const n = await withWriteConnection(async (c) => {
     try {
@@ -4865,6 +4867,44 @@ async function switchDeadClientToWorkspace(row) {
   });
   return n ? { ok: true, checked: checks } : { ok: false, reason: 'het token is intussen gewijzigd; niets aangepast' };
 }
+
+// Knop "Werkplek-koppeling gebruiken" (tab Koppelingen van een klant, december 2026). Een eigen
+// klant-token gaat vóór de werkplek-login; mist dat token publiceerrechten (bij Soestdijk:
+// pages_manage_posts), dan lukt posten niet, ook al heeft de werkplek-login die rechten wel.
+// Stap 1 (apply false): alleen kijken. Stap 2 (apply true): het eigen klant-token weghalen, met
+// precies dezelfde controles als de cron (switchDeadClientToWorkspace: de werkplek-login beheert de
+// pagina en het Instagram-account echt en heeft toegang tot het advertentieaccount; alleen als het
+// token intussen niet veranderd is). Alleen eigenaar, manager of platform-admin.
+const PUBLISH_PERMS = ['pages_manage_posts', 'instagram_content_publish'];
+router.post('/api/mkt/clients/:clientId/meta/use-workspace', requireMkt, async (req, res) => {
+  try {
+    if (!mktIsOwnerOrManager(req)) return res.status(403).json({ error: 'Alleen eigenaar of manager' });
+    const wsId = req.session.mkt.workspaceId;
+    const okClient = await clientInWorkspace(req.params.clientId, wsId);
+    if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
+    const row = await withReadConnection(async (c) => (await c.query(
+      'SELECT client_id, workspace_id, meta_access_token, meta_page_id, meta_ig_user_id, meta_ad_account_id FROM marketing.client_integrations WHERE client_id=$1 AND workspace_id=$2',
+      [okClient, wsId]
+    )).rows[0]);
+    if (!row || !row.meta_access_token) return res.json({ success: true, already: true });
+    const ws = await withReadConnection(async (c) => (await c.query(
+      'SELECT meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [wsId]
+    )).rows[0]);
+    const wsTok = ws ? decryptSecret(ws.meta_access_token) : null;
+    if (!wsTok) return res.status(400).json({ error: 'De werkplek heeft nog geen Facebook-login. Koppel eerst bij Werkplek-koppeling. Er is niets aangepast.' });
+    const wsPerm = await tokenPermissions(wsTok);
+    if (wsPerm.err) return res.status(400).json({ error: 'De werkplek-login werkt niet (' + wsPerm.err + '). Er is niets aangepast.' });
+    const wsMissing = PUBLISH_PERMS.filter((x) => !wsPerm.granted.has(x));
+    if (wsMissing.length) return res.status(400).json({ error: 'De werkplek-login mist zelf ook ' + wsMissing.join(' en ') + '. Koppel eerst opnieuw bij Werkplek-koppeling. Er is niets aangepast.' });
+    const cPerm = await tokenPermissions(decryptSecret(row.meta_access_token));
+    const clientMissing = cPerm.err ? null : PUBLISH_PERMS.filter((x) => !cPerm.granted.has(x));
+    const apply = !!(req.body && req.body.apply === true);
+    const r = await switchDeadClientToWorkspace(row, { dryRun: !apply });
+    if (!r.ok) return res.status(400).json({ error: 'Overstappen kan niet: ' + r.reason + '. Er is niets aangepast.', client_missing: clientMissing });
+    if (apply) console.log('[meta-use-workspace]', JSON.stringify({ workspace: wsId, client: okClient, checked: r.checked }));
+    res.json({ success: true, applied: apply, checked: r.checked, client_missing: clientMissing, client_token_error: cPerm.err || null });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 // Automatische token-verversing (EasyCron). Roep periodiek aan, bijv. wekelijks:
 //   https://<domein>/api/mkt/cron/refresh-meta-tokens?cron_secret=XXX
