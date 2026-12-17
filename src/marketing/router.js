@@ -10821,6 +10821,8 @@ router.get('/api/mkt/clients/:clientId/ig-profile', requireMkt, async (req, res)
       const inFeed = all.filter((p) => !(filterOn && p.in_feed === false));
       out.hidden_reels = all.length - inFeed.length;
       out.media = inFeed;
+      // Tabblad Reels in Visuals: alle Reels, ook die alleen in het Reels-tabblad staan (in_feed false).
+      out.reels = all.filter((p) => p.product === 'REELS').slice(0, 24);
     } catch (e) { out.errors.media = e.message; }
     // Vastgezette posts (migratie 043): Instagram geeft niet door welke posts vastgezet zijn, dus het
     // team geeft ze zelf aan. Ze staan bovenaan, net als op het profiel. Alleen posts van dit account.

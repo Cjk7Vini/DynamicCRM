@@ -5835,14 +5835,16 @@ function renderVisuals(){
   } else {
     head='<div style="font-size:13.5px;color:var(--muted);line-height:1.5">'+(pr.off?'Visuals staat uit.':(pr.error?esc(pr.error):'Instagram is nog niet gekoppeld voor deze klant.'))+' Hieronder zie je alleen de geplande posts.</div>';
   }
-  var tiles=planned.map(function(p){
+  // Tegel van een geplande post; ratio 3/4 (raster) of 9/16 (Reels).
+  var plannedTile=function(p,ratio){
     var drag=visCanDrag(p);
     var kind=p.post_type==='reel'?'reel':((p.post_type==='carrousel'&&isCarPost(p))?'carrousel':'');
     return '<div class="vis-tile" data-pid="'+p.id+'" '+(drag?('draggable="true" ondragstart="visDragStart(event,'+p.id+')" ondragover="visDragOver(event)" ondragleave="visDragLeave(event)" ondrop="visDrop(event,'+p.id+')"'):'ondragover="visDragOver(event)" ondragleave="visDragLeave(event)" ondrop="visDrop(event,'+p.id+')"')+
-      ' onclick="visOpen(\'p\',\''+escJs(p.id)+'\')" title="'+esc((p.title||'')+(drag?' (sleep om de datum te wisselen)':(p.auto_publish&&ME&&ME.role==='client'?' (wordt automatisch geplaatst: alleen het team kan dit verschuiven)':'')))+'" style="position:relative;aspect-ratio:3/4;background:#111 center/cover no-repeat url(\''+escJs(visThumb(p))+'\');cursor:pointer;outline-offset:-3px">'+
+      ' onclick="visOpen(\'p\',\''+escJs(p.id)+'\')" title="'+esc((p.title||'')+(drag?' (sleep om de datum te wisselen)':(p.auto_publish&&ME&&ME.role==='client'?' (wordt automatisch geplaatst: alleen het team kan dit verschuiven)':'')))+'" style="position:relative;aspect-ratio:'+(ratio||'3/4')+';background:#111 center/cover no-repeat url(\''+escJs(visThumb(p))+'\');cursor:pointer;outline-offset:-3px">'+
       visIcon(kind)+
       '<div style="position:absolute;left:6px;bottom:6px;right:6px;display:flex"><span style="background:rgba(0,0,0,.68);color:#fff;font-size:10.5px;font-weight:700;padding:3px 7px;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+(p.auto_publish?'Automatisch ':'Gepland ')+esc(visFmtDate(p.scheduled_at))+'</span></div></div>';
-  }).join('');
+  };
+  var tiles=planned.map(function(p){return plannedTile(p,'3/4');}).join('');
   var realTile=function(m){
     var kind=(m.media_type==='VIDEO'||m.product==='REELS')?'reel':(m.media_type==='CAROUSEL_ALBUM'?'carrousel':'');
     return '<div onclick="visOpen(\'m\',\''+escJs(m.id)+'\')" title="'+(m.pinned?'Vastgezet bovenaan het profiel. ':'')+'Al geplaatst op Instagram: deze post kun je niet verschuiven (Instagram staat dat niet toe)." style="position:relative;aspect-ratio:3/4;background:#111 center/cover no-repeat url(\''+escJs(m.thumb||'')+'\');cursor:pointer">'+visIcon(kind)+(m.pinned?visPinIcon():'')+'</div>';
@@ -5859,11 +5861,37 @@ function renderVisuals(){
     (pr.hidden_reels?(' '+pr.hidden_reels+' Reel'+(pr.hidden_reels===1?' staat':'s staan')+' alleen in het Reels-tabblad (bijvoorbeeld proefreels) en '+(pr.hidden_reels===1?'staat':'staan')+' daarom niet in het raster.'):'')+
     ((pr.pinned_available&&canEditContent())?(' Vastgezette posts zet je bovenaan via een klik op de post, net als op Instagram.'):'')+'</div>';
   var msg=VIS.msg?('<div id="visMsg" style="font-size:13px;margin-bottom:8px;color:'+(VIS.msgOk?'var(--ok)':'var(--err)')+'">'+esc(VIS.msg)+'</div>'):'';
-  return '<div class="card" style="max-width:640px;margin:0 auto;padding:20px">'+head+info+msg+
-    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px">'+pinnedTiles+tiles+real+'</div>'+
-    ((pr.errors&&pr.errors.media)?('<div style="font-size:12px;color:var(--muted);margin-top:8px">De echte posts konden niet worden opgehaald.</div>'):'')+
+  // Twee tabbladen zoals op een Instagram-profiel: Raster en Reels.
+  var tab=VIS.tab==='reels'?'reels':'grid';
+  var tabBtn=function(k,l){return '<button onclick="visTab(\''+k+'\')" style="flex:1;background:none;border:none;border-bottom:2px solid '+(tab===k?'var(--text)':'transparent')+';color:'+(tab===k?'var(--text)':'var(--muted)')+';padding:10px;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit">'+l+'</button>';};
+  var tabs='<div style="display:flex;border-bottom:1px solid var(--line);margin-top:14px">'+tabBtn('grid','Raster')+tabBtn('reels','Reels')+'</div>';
+  var errMedia=(pr.errors&&pr.errors.media)?('<div style="font-size:12px;color:var(--muted);margin-top:8px">De echte posts konden niet worden opgehaald.</div>'):'';
+  if(tab==='reels'){
+    var pReels=planned.filter(visIsReelPost);
+    var reels=Array.isArray(pr.reels)?pr.reels:[];
+    var nOff=reels.filter(function(m){return m.in_feed===false;}).length;
+    var rInfo='<div style="font-size:12.5px;color:var(--muted);margin:12px 0 8px;line-height:1.5">'+
+      (pReels.length?('<b style="color:var(--text)">'+pReels.length+' geplande Reel'+(pReels.length===1?'':'s')+'</b> staan vooraan.'+(canEditContent()?' Sleep een geplande Reel op een andere om hun datums te wisselen.':'')+' '):'')+
+      (reels.length?('Daarna de Reels die al op Instagram staan.'+(nOff?(' Reels met het label "Niet in raster" (bijvoorbeeld proefreels) staan alleen hier en niet in het raster van het profiel.'):'')):(pReels.length?'':'Er zijn nog geen Reels.'))+'</div>';
+    var rTiles=pReels.map(function(p){return plannedTile(p,'9/16');}).join('')+reels.map(visReelTile).join('');
+    return '<div class="card" style="max-width:640px;margin:0 auto;padding:20px">'+head+tabs+rInfo+msg+
+      '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px">'+rTiles+'</div>'+errMedia+'</div>';
+  }
+  return '<div class="card" style="max-width:640px;margin:0 auto;padding:20px">'+head+tabs+info+msg+
+    '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px">'+pinnedTiles+tiles+real+'</div>'+errMedia+
   '</div>';
 }
+// Tabblad Reels in Visuals: geplande posts met een video (of type Reel), en de Reels op Instagram.
+function visIsReelPost(p){
+  if(p.post_type==='carrousel'||p.post_type==='story'||p.post_type==='storyreeks')return false;
+  return p.post_type==='reel'||visIsVideo(p.asset_url,p.asset_type);
+}
+function visReelTile(m){
+  var off=m.in_feed===false;
+  return '<div onclick="visOpen(\'m\',\''+escJs(m.id)+'\')" title="'+(off?'Staat alleen in het Reels-tabblad, niet in het raster van het profiel (bijvoorbeeld een proefreel). ':'')+'Al geplaatst op Instagram." style="position:relative;aspect-ratio:9/16;background:#111 center/cover no-repeat url(\''+escJs(m.thumb||'')+'\');cursor:pointer">'+visIcon('reel')+
+    (off?'<div style="position:absolute;left:6px;bottom:6px;right:6px;display:flex"><span style="background:#f59e0b;color:#111;font-size:10.5px;font-weight:800;padding:3px 7px;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Niet in raster</span></div>':'')+'</div>';
+}
+function visTab(k){VIS.tab=(k==='reels'?'reels':'grid');VIS.msg='';var body=document.getElementById('postsBody');if(body&&CONTENT_VIEW==='visuals')body.innerHTML=renderVisuals();}
 function visPinIcon(){return '<svg width="16" height="16" viewBox="0 0 24 24" fill="#fff" style="position:absolute;top:7px;left:7px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.7))"><path d="M16 3l5 5-3 1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4z"/></svg>';}
 // Vastzetten of losmaken (migratie 043). Nieuwste vastgezette post komt vooraan, zoals op Instagram.
 async function visTogglePin(id){
@@ -5906,10 +5934,11 @@ function visOpen(kind,id){
     var p=_CONTENT_POSTS.filter(function(x){return String(x.id)===String(id);})[0]; if(!p)return;
     items=visMedia(p); cap=p.body||p.title||''; when=(p.auto_publish?'Wordt automatisch geplaatst op ':'Gepland op ')+visFmtDate(p.scheduled_at); postId=p.id; title=p.title||'';
   } else {
-    var m=((VIS.profile&&VIS.profile.media)||[]).filter(function(x){return String(x.id)===String(id);})[0]; if(!m)return;
+    var m=((VIS.profile&&VIS.profile.media)||[]).concat((VIS.profile&&VIS.profile.reels)||[]).filter(function(x){return String(x.id)===String(id);})[0]; if(!m)return;
     items=[{url:(m.media_type==='VIDEO'?m.media_url:(m.media_url||m.thumb)),type:(m.media_type==='VIDEO'?'video':'image'),poster:m.thumb}];
     cap=m.caption||''; when=m.timestamp?('Geplaatst op '+visFmtDate(m.timestamp)):''; link=m.permalink||'';
-    if(VIS.profile&&VIS.profile.pinned_available&&canEditContent()){
+    if(m.in_feed===false)when+=' · Staat alleen in het Reels-tabblad, niet in het raster van het profiel.';
+    else if(VIS.profile&&VIS.profile.pinned_available&&canEditContent()){
       var nPin=(VIS.profile.media||[]).filter(function(x){return x.pinned;}).length;
       if(m.pinned)pinBtn='<button class="btn btn-ghost" style="padding:7px 12px;font-size:12.5px" onclick="visTogglePin(\''+escJs(m.id)+'\')">Niet meer vastzetten</button>';
       else if(nPin<3)pinBtn='<button class="btn btn-ghost" style="padding:7px 12px;font-size:12.5px" onclick="visTogglePin(\''+escJs(m.id)+'\')" title="Staat deze post op Instagram vastgezet bovenaan het profiel? Zet hem hier ook vast.">Vastzetten bovenaan</button>';
