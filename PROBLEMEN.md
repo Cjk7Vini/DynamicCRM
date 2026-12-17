@@ -29,7 +29,7 @@ Laatst bijgewerkt: 11 november 2026.
 - **Opgelost als:** `/api/mkt/meta/assets-debug` in die werkplek toont `instagram_content_publish` en `pages_manage_posts` bij `granted`, en de controle vooraf op het bord staat op "Klaar".
 
 ## P4. Nog niet echt getest bij Meta
-- **Video naar een Facebook-pagina** (`/videos` met `file_url`): alleen getest met nagebootste antwoorden.
+- **Video naar een Facebook-pagina** (`/videos` met `file_url`): eerste echte poging (december 2026) gaf "(#100) No permission to publish the video", terwijl een foto naar dezelfde pagina wel lukte (13 november). De code gebruikte de afgeschafte video-host `graph-video.facebook.com`; nu `graph.facebook.com` (Meta: "use the graph.facebook.com host ... when uploading videos"). Terugval: `MKT_FB_VIDEO_OLD_HOST=1`. **Controle:** dezelfde post opnieuw "Nu publiceren" (alleen Facebook wordt opnieuw geprobeerd) en kijken of de video op de pagina staat. Lukt het niet, dan zijn de volgende verdachten: de Meta-app in testmodus, of de rol (CREATE_CONTENT) van de persoon die gekoppeld heeft op de pagina.
 - **Omslag bij een Reel** (`cover_url`): alleen getest met nagebootste antwoorden.
 - **Story-reeks** (11 november 2026): alleen getest met nagebootste antwoorden, inclusief de dagelijkse grens (`content_publishing_limit`).
 - **Volgende stap:** op een testaccount één video naar Facebook, één Reel met omslag en één story-reeks van 3 (met een video erin) plaatsen.

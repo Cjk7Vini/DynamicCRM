@@ -5494,11 +5494,16 @@ async function publishToMeta(intg, token, channel, mediaUrl, mediaType, caption,
     return { id: pub.id, channel: 'facebook' };
   } catch (e) { throw withPageHint(e); }
 }
-// Video-uploads naar een Facebook-pagina gaan via de video-host van Meta.
-const GRAPH_VIDEO = 'https://graph-video.facebook.com/v21.0';
+// Video-uploads naar een Facebook-pagina. Meta heeft de aparte video-host graph-video.facebook.com
+// afgeschaft (Video API-overzicht: uploads via graph.facebook.com). Via de oude host gaf elke video
+// "(#100) No permission to publish the video" (december 2026), terwijl foto's via graph.facebook.com
+// wel lukten. Oude host terug: MKT_FB_VIDEO_OLD_HOST=1.
+function graphVideoBase() {
+  return process.env.MKT_FB_VIDEO_OLD_HOST === '1' ? 'https://graph-video.facebook.com/v21.0' : GRAPH;
+}
 async function graphVideoPost(pathAndId, params) {
   const body = new URLSearchParams(params);
-  const r = await fetch(`${GRAPH_VIDEO}/${pathAndId}`, { method: 'POST', body });
+  const r = await fetch(`${graphVideoBase()}/${pathAndId}`, { method: 'POST', body });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error(metaErrorMessage(j));
   return j;
