@@ -1349,8 +1349,10 @@ async function loadWsClients(id){
   }catch(e){ panel.textContent='Netwerkfout.'; }
 }
 var CAN_MANAGE_VIS=false;
+var ACC_EMAIL={};
 function renderAccounts(accs){
   var roles=['owner','manager','member','client'];
+  ACC_EMAIL={}; (accs||[]).forEach(function(a){ACC_EMAIL[a.id]=a.email;});
   document.getElementById('wsmAccounts').innerHTML='<table class="acc-tbl"><tbody>'+accs.map(function(a){
     var status=a.banned?'<span class="acc-badge acc-off">geband</span>':(a.active?'<span class="acc-badge acc-on">actief</span>':'<span class="acc-badge acc-off">inactief</span>');
     // Inloggedrag, net als bij de dashboard-accounts (laatst actief, sessie en logins
@@ -1372,7 +1374,7 @@ function renderAccounts(accs){
       '<td>'+roleSel+'</td><td>'+status+'</td>'+
       '<td style="text-align:right;white-space:nowrap">'+
         ((pa&&CAN_MANAGE_VIS&&!pa.superadmin&&pa.user_id)?'<button class="mini" onclick="openVis('+pa.user_id+')">Werkplekken</button>':'')+
-        '<button class="mini" onclick="resetPw('+a.id+')">Reset ww</button>'+
+        '<button class="mini" onclick="openPwModal('+a.id+')">Wachtwoord</button>'+
         '<button class="mini" onclick="toggleAcc('+a.id+','+(a.active?'false':'true')+')">'+(a.active?'Deactiveer':'Activeer')+'</button>'+
         '<button class="mini" style="color:#991b1b;border-color:#fecaca" onclick="delAcc('+a.id+",'"+esc(a.email).replace(/'/g,"")+"')\">Verwijder</button>"+
       '</td></tr>';
@@ -1434,6 +1436,54 @@ async function saveVis(userId){
     if(r.ok&&d.success){ wsmMsg(true,all?'Opgeslagen: alle workspaces zichtbaar.':('Opgeslagen: '+d.selected.length+' workspace(s) zichtbaar.')); closeVis(); }
     else wsmMsg(false,d.error||'Opslaan mislukt.');
   }catch(e){ wsmMsg(false,'Netwerkfout.'); }
+}
+// Wachtwoord van een workspace-account instellen: zelf typen of laten maken, en de gebruiker
+// eventueel een mail sturen met het nieuwe wachtwoord (server: reset-password met notify).
+function openPwModal(id){
+  var email=ACC_EMAIL[id]||'';
+  var ov=document.getElementById('pwOverlay'); if(ov)ov.remove();
+  ov=document.createElement('div'); ov.id='pwOverlay';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(17,24,39,.45);display:flex;align-items:center;justify-content:center;z-index:1000;padding:16px';
+  ov.onclick=function(e){if(e.target===ov)ov.remove();};
+  ov.innerHTML='<div style="background:#fff;border-radius:14px;max-width:440px;width:100%;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.25)">'+
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><div style="font-weight:700;font-size:17px">Wachtwoord aanpassen</div>'+
+    '<span onclick="document.getElementById(\'pwOverlay\').remove()" style="cursor:pointer;color:var(--text-3);font-size:22px;line-height:1">&times;</span></div>'+
+    '<div style="color:var(--text-2);font-size:13px;margin-bottom:14px">'+esc(email)+'</div>'+
+    '<label style="display:block;font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:5px">Nieuw wachtwoord</label>'+
+    '<div class="password-row"><input type="text" id="pwNew" autocomplete="off" spellcheck="false" placeholder="Typ een wachtwoord of klik op Genereer"><button class="btn-gen" onclick="document.getElementById(\'pwNew\').value=mktPwd()">Genereer</button></div>'+
+    '<div style="color:var(--text-3);font-size:12px;margin:6px 0 14px">Minimaal 8 tekens, met een hoofdletter, een kleine letter en een cijfer.</div>'+
+    '<label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;color:var(--text-1);cursor:pointer;text-transform:none;letter-spacing:normal;font-weight:500"><input type="checkbox" id="pwNotify" checked style="margin-top:2px;width:auto">'+
+    '<span>Stuur een e-mail naar '+esc(email)+' dat de beheerder het wachtwoord heeft aangepast, met het nieuwe wachtwoord</span></label>'+
+    '<div id="pwMsg" style="display:none;margin-top:14px;padding:10px 12px;border-radius:8px;font-size:13px"></div>'+
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">'+
+      '<button class="btn-gen" onclick="document.getElementById(\'pwOverlay\').remove()">Sluiten</button>'+
+      '<button class="btn-gen" id="pwSave" style="background:#111827;color:#fff;border-color:#111827" onclick="savePw('+Number(id)+')">Opslaan</button>'+
+    '</div></div>';
+  document.body.appendChild(ov);
+  setTimeout(function(){var f=document.getElementById('pwNew');if(f)f.focus();},30);
+}
+function pwMsg(ok,html){var el=document.getElementById('pwMsg');if(!el)return;el.style.display='block';el.style.background=ok?'#ecfdf5':'#fef2f2';el.style.color=ok?'#065f46':'#991b1b';el.style.border='1px solid '+(ok?'#a7f3d0':'#fecaca');el.innerHTML=html;}
+async function savePw(id){
+  var np=(document.getElementById('pwNew').value||'');
+  var notify=!!document.getElementById('pwNotify').checked;
+  if(!(np.length>=8&&/[A-Z]/.test(np)&&/[a-z]/.test(np)&&/[0-9]/.test(np))){pwMsg(false,'Het wachtwoord moet minimaal 8 tekens hebben, met een hoofdletter, een kleine letter en een cijfer.');return;}
+  if(/^\s|\s$/.test(np)){pwMsg(false,'Het wachtwoord begint of eindigt met een spatie. Haal die weg.');return;}
+  var btn=document.getElementById('pwSave'); btn.disabled=true; btn.textContent='Opslaan...';
+  try{
+    var r=await fetch('/api/mkt/admin/accounts/'+id+'/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({password:np,notify:notify})});
+    var d={}; try{d=await r.json();}catch(e){}
+    if(r.ok&&d.success){
+      var m='<b>Wachtwoord opgeslagen.</b>';
+      if(d.mail==='verstuurd')m+=' De e-mail met het nieuwe wachtwoord is verstuurd naar '+esc(d.email||'')+'.';
+      else if(d.mail==='mislukt')m+=' Let op: de e-mail kon niet worden verstuurd. Geef het wachtwoord zelf door: <b>'+esc(np)+'</b>';
+      else if(d.mail==='niet_ingesteld')m+=' Let op: e-mail staat uit of is niet ingesteld. Geef het wachtwoord zelf door: <b>'+esc(np)+'</b>';
+      else m+=' Er is geen e-mail verstuurd. Nieuw wachtwoord: <b>'+esc(np)+'</b>';
+      if(d.rows>1)m+='<div style="margin-top:6px;font-size:12px">Deze login hoort bij '+d.rows+' werkplekken; het nieuwe wachtwoord geldt voor alle.</div>';
+      pwMsg(true,m); btn.textContent='Opgeslagen'; return;
+    }
+    pwMsg(false,esc(d.error||'Opslaan is niet gelukt.'));
+  }catch(e){ pwMsg(false,'Netwerkfout.'); }
+  btn.disabled=false; btn.textContent='Opslaan';
 }
 async function resetPw(id){
   var np=mktPwd();

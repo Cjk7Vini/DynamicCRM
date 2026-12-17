@@ -561,16 +561,46 @@ router.post('/api/mkt/admin/workspaces/:id/accounts', requireDhcAdmin, adminWsGu
 });
 
 // Wachtwoord van een account resetten (support).
+// Wachtwoord van een account instellen (create-user). De beheerder kiest het wachtwoord zelf
+// (of laat het maken) en kan de gebruiker er een mail over sturen met het nieuwe wachtwoord
+// (verzoek eigenaar, december 2026). Rijen met hetzelfde e-mailadres en hetzelfde oude
+// wachtwoord (één login in meerdere werkplekken) gaan mee, anders kon die persoon niet meer
+// inloggen (de login vergelijkt met de eerste rij). Oude werking (alleen deze rij, geen mail):
+// MKT_ADMIN_PW_OLD=1. Mail uit: MKT_ADMIN_PW_MAIL=0.
 router.post('/api/mkt/admin/accounts/:id/reset-password', requireDhcAdmin, adminAccGuard, async (req, res) => {
   try {
     const { password } = req.body || {};
     if (!validPassword(password)) return res.status(400).json({ error: 'Wachtwoord: min. 8 tekens, hoofd- en kleine letter en een cijfer' });
     const hash = await bcrypt.hash(password, SALT_ROUNDS);
-    const done = await withWriteConnection(async (c) => (await c.query(
-      'UPDATE marketing.accounts SET password_hash=$1 WHERE id=$2 RETURNING id', [hash, req.params.id]
+    if (process.env.MKT_ADMIN_PW_OLD === '1') {
+      const done = await withWriteConnection(async (c) => (await c.query(
+        'UPDATE marketing.accounts SET password_hash=$1 WHERE id=$2 RETURNING id', [hash, req.params.id]
+      )).rows[0]);
+      if (!done) return res.status(404).json({ error: 'Account niet gevonden' });
+      return res.json({ success: true, temp_password: password });
+    }
+    const acc = await withReadConnection(async (c) => (await c.query(
+      'SELECT id, email, password_hash FROM marketing.accounts WHERE id=$1', [req.params.id]
     )).rows[0]);
-    if (!done) return res.status(404).json({ error: 'Account niet gevonden' });
-    res.json({ success: true, temp_password: password });
+    if (!acc) return res.status(404).json({ error: 'Account niet gevonden' });
+    const n = await withWriteConnection(async (c) => (await c.query(
+      'UPDATE marketing.accounts SET password_hash=$1 WHERE email=$2 AND password_hash=$3', [hash, acc.email, acc.password_hash]
+    )).rowCount);
+    if (!n) return res.status(409).json({ error: 'Het wachtwoord is net op een andere plek gewijzigd. Probeer het opnieuw.' });
+    let mail = 'uit';
+    if (req.body && req.body.notify === true) {
+      if (!adminPwMailOn()) mail = 'niet_ingesteld';
+      else {
+        try {
+          await Promise.race([
+            sendAdminPwMail(acc.email, String(password), mktWorkspaceUrl(req)),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('time-out')), 20000)),
+          ]);
+          mail = 'verstuurd';
+        } catch (e) { mail = 'mislukt'; console.warn('[mkt] mail nieuw wachtwoord mislukt:', e && e.message); }
+      }
+    }
+    res.json({ success: true, temp_password: password, email: acc.email, rows: n, mail });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -813,6 +843,39 @@ function pwChangedMailOn() {
   return process.env.MKT_PW_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
 }
 function mailEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function adminPwMailOn() {
+  return process.env.MKT_ADMIN_PW_MAIL !== '0' && !!_mktMailer && !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+// Adres van de workspace voor in de mail: MKT_WORKSPACE_URL, anders de host van deze server.
+function mktWorkspaceUrl(req) {
+  const env = String(process.env.MKT_WORKSPACE_URL || '').trim();
+  if (/^https:\/\/[^\s<>"]+$/i.test(env)) return env;
+  const host = String((req && req.get && req.get('host')) || '').trim();
+  return /^[a-z0-9.-]+(:\d+)?$/i.test(host) ? 'https://' + host + '/workspace' : '';
+}
+// Mail naar de gebruiker als de beheerder het wachtwoord heeft aangepast, met het nieuwe wachtwoord
+// (besluit eigenaar). Het wachtwoord komt nooit in een logboek.
+async function sendAdminPwMail(email, password, url) {
+  const support = mktSupportEmail();
+  const fromAddr = process.env.SMTP_FROM || process.env.SMTP_USER;
+  const from = fromAddr ? `"Marketing Studio" <${fromAddr}>` : undefined;
+  const text = `Hallo,\n\nDe beheerder heeft het wachtwoord van je workspace-account aangepast.\n\n` +
+    `E-mailadres: ${email}\nNieuw wachtwoord: ${password}\n\n` +
+    (url ? `Inloggen: ${url}\n\n` : '') +
+    `Tip: typ het wachtwoord zelf in. Vult je browser nog een oud wachtwoord in, haal dat dan eerst weg.\n` +
+    `Wil je een eigen wachtwoord? Wijzig het na het inloggen via het menu linksboven, Instellingen.\n\n` +
+    `Vragen? Neem contact op met support: ${support}\n\nMarketing Studio`;
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1f2937;max-width:520px">` +
+    `<p>Hallo,</p>` +
+    `<p>De beheerder heeft het wachtwoord van je workspace-account aangepast.</p>` +
+    `<table style="border-collapse:collapse;margin:6px 0 14px"><tr><td style="padding:4px 12px 4px 0;color:#6b7280">E-mailadres</td><td style="padding:4px 0"><strong>${mailEsc(email)}</strong></td></tr>` +
+    `<tr><td style="padding:4px 12px 4px 0;color:#6b7280">Nieuw wachtwoord</td><td style="padding:4px 0"><strong style="font-family:Consolas,Menlo,monospace;font-size:16px">${mailEsc(password)}</strong></td></tr></table>` +
+    (url ? `<p><a href="${mailEsc(url)}" style="display:inline-block;background:#17b2c6;color:#fff;text-decoration:none;font-weight:bold;padding:11px 20px;border-radius:8px">Inloggen</a></p>` : '') +
+    `<p style="font-size:13px;color:#4b5563">Tip: typ het wachtwoord zelf in. Vult je browser nog een oud wachtwoord in, haal dat dan eerst weg.<br>Wil je een eigen wachtwoord? Wijzig het na het inloggen via het menu linksboven, Instellingen.</p>` +
+    `<p style="font-size:13px;color:#4b5563">Vragen? Neem contact op met support: <a href="mailto:${mailEsc(support)}">${mailEsc(support)}</a></p>` +
+    `<p>Marketing Studio</p></div>`;
+  return _mktMailer({ ...(from ? { from } : {}), to: email, subject: 'Je wachtwoord is aangepast', text, html });
+}
 async function sendPwChangedMail(email) {
   const when = new Date().toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   const support = mktSupportEmail();
