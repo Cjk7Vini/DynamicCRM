@@ -126,6 +126,11 @@ Blijvende kennis uit opgeloste problemen: wat de oorzaak was, hoe het is opgelos
 - De code slaat een ontbrekende kolom bewust stil over (zodat alles blijft werken). Gevolg in november 2026: migratie 012 ontbrak, en een carrousel viel na opslaan steeds terug naar "Bericht", zonder foutmelding.
 - **Controle:** een query op `information_schema` die per migratie laat zien welke kolom of tabel ontbreekt. Geeft hij niets terug, dan staat alles erin.
 
+### Een ID uit de database is soms tekst (december 2026)
+- **Probleem:** slepen in Visuals gaf "Cannot read properties of undefined (reading 'status')". De route `posts/swap-dates` zocht de twee posts terug met `r.id === a` (getal). In productie is `content_posts.id` een groot getaltype (bigint), en de databasekoppeling geeft dat als tekst terug, dus `"123" === 123` was nooit waar. De test gebruikte een gewoon getal (serial) en zag het niet. Er veranderde niets aan de datums (de transactie werd teruggedraaid).
+- **Oplossing:** ID's uit de database altijd als tekst vergelijken (`String(r.id) === String(a)`), en een test met `bigserial` draaien als het ID uit een bestaande tabel komt.
+- **Herkennen:** een fout over `undefined` direct na het opzoeken van een rij die er wel is.
+
 ---
 
 ## Wat mag volgens de voorwaarden van Meta
