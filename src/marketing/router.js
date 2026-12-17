@@ -10919,7 +10919,9 @@ router.post('/api/mkt/clients/:clientId/posts/swap-dates', requireMkt, async (re
           [[a, b], wsId, okClient]
         )).rows;
         if (rows.length !== 2) { await c.query('ROLLBACK'); return { code: 404, error: 'Post niet gevonden' }; }
-        const pa = rows.find((r) => r.id === a); const pb = rows.find((r) => r.id === b);
+        // Het ID komt als tekst terug (groot getaltype in de database): als tekst vergelijken.
+        const pa = rows.find((r) => String(r.id) === String(a)); const pb = rows.find((r) => String(r.id) === String(b));
+        if (!pa || !pb) { await c.query('ROLLBACK'); return { code: 404, error: 'Post niet gevonden' }; }
         const posted = (r) => r.status === 'published' || r.published_at || r.ig_published_at || r.fb_published_at;
         if (posted(pa) || posted(pb)) { await c.query('ROLLBACK'); return { code: 400, error: 'Een geplaatste post kun je niet meer verschuiven' }; }
         if (!pa.scheduled_at || !pb.scheduled_at) { await c.query('ROLLBACK'); return { code: 400, error: 'Beide posts moeten een datum hebben' }; }
