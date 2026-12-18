@@ -1918,7 +1918,9 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
     const status = String(req.query.status || '');
     const filterStatus = POST_STATUS.includes(status) ? status : null;
-    // Klant-account ziet alleen wat gedeeld is (ter goedkeuring, goedgekeurd of wijzigingen).
+    // Klant-account ziet sinds december 2026 alle posts van het eigen bord (besluit eigenaar: het bord
+    // was leeg zolang niets ter goedkeuring stond, en een klant zag zijn eigen nieuwe post niet terug).
+    // Oude werking (alleen ter goedkeuring, goedgekeurd, wijzigingen of geplaatst): MKT_CLIENT_ALL_POSTS=0.
     const clientOnly = mktClientLocked(req);
     const hasLabels = await contentLabelsAvailable();
     const hasComments = await contentCommentsAvailable();
@@ -1974,7 +1976,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
          LEFT JOIN marketing.assets a ON a.id = p.asset_id
         WHERE p.workspace_id=$1 AND p.client_id=$2
           ${filterStatus ? 'AND p.status=$3' : ''}
-          ${clientOnly ? "AND (p.approval <> 'none' OR p.status='published')" : ''}
+          ${(clientOnly && process.env.MKT_CLIENT_ALL_POSTS === '0') ? "AND (p.approval <> 'none' OR p.status='published')" : ''}
         ORDER BY p.scheduled_at ASC NULLS LAST, p.created_at DESC`,
       params
     )).rows);
