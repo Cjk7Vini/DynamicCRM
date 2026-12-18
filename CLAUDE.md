@@ -65,6 +65,7 @@ De keuze zit op één plek: `pickIgRoute(creds)` in `router.js`. Die wordt gebru
 
 ### Advertentiecijfers (Marketing API)
 - Meta geeft standaard maar 25 regels per pagina. Lijsten en insights altijd met `graphGetAll` ophalen (volgt `paging.next`), nooit met een losse `graphGet`, anders vallen campagnes, ad sets of advertenties stil weg.
+- Volgorde in de tabellen per campagne (tab Campagnes bij de klant en Rapportage): live ad sets bovenaan, en binnen een set de live advertenties bovenaan (`liveFirst`, verzoek Fleur, december 2026); verder de volgorde van Meta.
 - Ad sets en advertenties zonder cijfers in de gekozen periode (meestal gepauzeerd) krijgen hun totaal sinds start in een apart veld `lifetime`. Dat telt nooit mee in de periodetotalen; de weergave toont het gedempt met "totaal sinds start".
 
 ### Gemeten definities (1 op 1 met de Instagram-app)
