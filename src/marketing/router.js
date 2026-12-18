@@ -1980,7 +1980,7 @@ router.get('/api/mkt/clients/:clientId/posts', requireMkt, async (req, res) => {
         ORDER BY p.scheduled_at ASC NULLS LAST, p.created_at DESC`,
       params
     )).rows);
-    res.json({ success: true, posts: rows, extras: hasExtras, activity: await postActivityAvailable(), publish_both: hasBoth, reel_cover: hasReelCover, story_series: hasSeries, story_series_max: STORY_SERIES_MAX, posted_in_place: hasBoardCol });
+    res.json({ success: true, posts: rows, extras: hasExtras, activity: await postActivityAvailable(), publish_both: hasBoth, fb_carousel: fbCarouselOn(), reel_cover: hasReelCover, story_series: hasSeries, story_series_max: STORY_SERIES_MAX, posted_in_place: hasBoardCol });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2094,7 +2094,11 @@ async function postReadiness(wsId, okClient) {
           else if (!creds.pageId) issues.push('Facebook: er is geen Facebook-pagina gekoppeld bij deze klant.');
           else if (perms && perms.err) unknown.push('Facebook: rechten konden niet gecontroleerd worden (' + perms.err + ').');
           else if (perms && !perms.granted.has('pages_manage_posts')) issues.push('Facebook: de koppeling mist het recht om op de pagina te posten (pages_manage_posts). Klik op Werkplek-koppeling, Koppel met Facebook.');
-          if (isCarousel) issues.push('Facebook: een carrousel kan niet naar Facebook. Kies het kanaal Instagram.');
+          if (isCarousel && !fbCarouselOn()) issues.push('Facebook: een carrousel kan niet naar Facebook. Kies het kanaal Instagram.');
+          else if (isCarousel) {
+            const fItems = hasCarousel ? await resolveCarouselAssets(wsId, okClient, p.carousel_asset_ids) : [];
+            if (carouselHasVideo(fItems)) issues.push('Facebook: ' + FB_CAROUSEL_VIDEO_MSG.charAt(0).toLowerCase() + FB_CAROUSEL_VIDEO_MSG.slice(1) + (channels.includes('instagram') ? ' Zo wordt de post ook niet op Instagram geplaatst.' : ''));
+          }
           if (hasType && (p.post_type === 'story' || p.post_type === 'storyreeks') && schedTypesOn()) issues.push('Facebook: een story kan alleen naar Instagram. Kies het kanaal Instagram.');
         }
       }
@@ -5618,6 +5622,43 @@ async function graphVideoPost(pathAndId, params) {
   return j;
 }
 
+// Carrousel naar een Facebook-pagina (december 2026, Fleur: in Business Suite kan het wel). Facebook kent
+// geen carrousel zoals Instagram, maar wel een bericht met meerdere foto's: eerst elke foto zonder te
+// plaatsen uploaden (`/photos` met published=false), dan één bericht op `/feed` met `attached_media`.
+// Alleen foto's: met een video erin wordt niets geplaatst. Uit: MKT_FB_CAROUSEL=0 (oude werking: weigeren).
+function fbCarouselOn() { return process.env.MKT_FB_CAROUSEL !== '0'; }
+function carouselHasVideo(items) { return (items || []).some((it) => it && it.mediaType === 'video'); }
+const FB_CAROUSEL_VIDEO_MSG = 'Een carrousel met een video kan niet naar Facebook: Facebook plaatst alleen meerdere foto\'s in één bericht. Kies het kanaal Instagram, of haal de video uit de carrousel.';
+async function publishCarouselToFacebook(pageId, token, items, caption, opts) {
+  if (!pageId) throw new Error('Facebook Page ID ontbreekt in de koppelingen');
+  const list = (Array.isArray(items) ? items : []).slice(0, 10);
+  if (list.length < 2) throw new Error('Een carrousel heeft minimaal 2 bestanden nodig (maximaal 10)');
+  if (carouselHasVideo(list)) throw new Error(FB_CAROUSEL_VIDEO_MSG + ' Er is niets geplaatst op Facebook.');
+  let pageToken = token; let pageTokErr = null;
+  try {
+    const pg = await graphGet(`${pageId}`, { fields: 'access_token', access_token: token });
+    if (pg.access_token) pageToken = pg.access_token; else pageTokErr = 'Meta gaf geen pagina-token terug voor pagina ' + pageId;
+  } catch (e) { pageTokErr = (e && e.message) ? e.message : 'pagina-token ophalen mislukt'; }
+  try {
+    // 1) De foto's klaarzetten zonder ze te plaatsen (niet zichtbaar op de pagina).
+    const ids = [];
+    for (const it of list) {
+      const ph = await graphPost(`${pageId}/photos`, { url: it.url, published: 'false', access_token: pageToken });
+      if (!ph || !ph.id) throw new Error('Facebook gaf geen ID terug voor een foto van de carrousel');
+      ids.push(String(ph.id));
+    }
+    // 2) Eén bericht met alle foto's, in dezelfde volgorde.
+    if (opts && opts.beforeCommit) await opts.beforeCommit({ container: null });
+    const params = { message: String(caption || ''), access_token: pageToken };
+    ids.forEach((id, i) => { params['attached_media[' + i + ']'] = JSON.stringify({ media_fbid: id }); });
+    const pub = await graphPost(`${pageId}/feed`, params);
+    return { id: pub.id, channel: 'facebook', carousel: true, count: ids.length };
+  } catch (e) {
+    const m = (e && e.message) ? e.message : String(e);
+    throw new Error(pageTokErr ? (m + ' [pagina-token: ' + pageTokErr + ']') : m);
+  }
+}
+
 // Publiceert een carousel (meerdere foto's/video's) als organische Instagram-post.
 // Elk item wordt eerst een container; video's worden verwerkt; daarna een carousel-
 // container en dan publiceren. items = [{ url, mediaType }]. Alleen Instagram.
@@ -5715,11 +5756,16 @@ router.post('/api/mkt/clients/:clientId/publish', requireMkt, async (req, res) =
 
     let result;
     if (Array.isArray(carouselAssetIds) && carouselAssetIds.length >= 2) {
-      // Carousel: alleen op Instagram.
-      if (channel !== 'instagram') return res.status(400).json({ error: 'Een carousel kan alleen op Instagram geplaatst worden' });
+      // Carousel: Instagram, of Facebook als bericht met meerdere foto's (alleen foto's).
+      if (channel !== 'instagram' && !fbCarouselOn()) return res.status(400).json({ error: 'Een carousel kan alleen op Instagram geplaatst worden' });
       const items = await resolveCarouselAssets(wsId, okClient, carouselAssetIds);
       if (items.length < 2) return res.status(400).json({ error: 'Kies minimaal 2 publieke bestanden (uit Content) voor de carousel' });
-      result = await publishCarouselToInstagram(igRoute.igId, igRoute.token, items, cap, igRoute);
+      if (channel === 'instagram') result = await publishCarouselToInstagram(igRoute.igId, igRoute.token, items, cap, igRoute);
+      else {
+        if (carouselHasVideo(items)) return res.status(400).json({ error: FB_CAROUSEL_VIDEO_MSG + ' Er is niets geplaatst.' });
+        if (!creds.pageId) return res.status(400).json({ error: 'Facebook: er is geen Facebook-pagina gekoppeld bij deze klant. Er is niets geplaatst.' });
+        result = await publishCarouselToFacebook(creds.pageId, token, items, cap);
+      }
     } else {
       // Enkel bestand (foto/video) of alleen tekst (Facebook).
       let mediaUrl = null, mediaType = 'image';
@@ -5861,7 +5907,8 @@ async function publishBothNow(req, res, wsId, okClient) {
   const { caption, assetId, postId, carouselAssetIds } = req.body || {};
   try {
     if (!(await publishBothAvailable())) return res.status(400).json({ error: 'Publiceren naar beide kanalen is nog niet beschikbaar (migratie 032 ontbreekt of staat uit).' });
-    if (Array.isArray(carouselAssetIds) && carouselAssetIds.length >= 2) return res.status(400).json({ error: 'Een carousel kan alleen op Instagram geplaatst worden' });
+    const isCarousel = Array.isArray(carouselAssetIds) && carouselAssetIds.length >= 2;
+    if (isCarousel && !fbCarouselOn()) return res.status(400).json({ error: 'Een carousel kan alleen op Instagram geplaatst worden' });
     const creds = await resolveClientMeta(wsId, okClient);
     const token = creds.token;
     // Vooraf controleren.
@@ -5869,15 +5916,25 @@ async function publishBothNow(req, res, wsId, okClient) {
     try { igRoute = await igPublishRoute(creds); } catch (e) { return res.status(400).json({ error: 'Instagram: ' + e.message + ' Er is niets geplaatst.' }); }
     if (!token) return res.status(400).json({ error: 'Facebook: publiceren naar Facebook vraagt een Facebook-koppeling (Koppel met Facebook). Er is niets geplaatst.' });
     if (!creds.pageId) return res.status(400).json({ error: 'Facebook: er is geen Facebook-pagina gekoppeld bij deze klant. Er is niets geplaatst.' });
-    if (!assetId) return res.status(400).json({ error: 'Instagram vereist een bestand. Kies er een. Er is niets geplaatst.' });
-    const asset = await withReadConnection(async (c) => (await c.query(
-      'SELECT url, resource_type, provider FROM marketing.assets WHERE id=$1 AND client_id=$2 AND workspace_id=$3',
-      [assetId, okClient, wsId]
-    )).rows[0]);
-    if (!asset) return res.status(404).json({ error: 'Gekozen bestand niet gevonden' });
-    if (asset.provider !== 'cloudinary' || !asset.url) return res.status(400).json({ error: 'Alleen bestanden met een publieke URL kunnen worden gepubliceerd' });
-    const mediaUrl = asset.url;
-    const mediaType = asset.resource_type === 'video' ? 'video' : 'image';
+    // Carrousel naar beide: eerst controleren (minimaal 2 bestanden, geen video), dan pas plaatsen.
+    let carItems = null;
+    if (isCarousel) {
+      carItems = await resolveCarouselAssets(wsId, okClient, carouselAssetIds);
+      if (carItems.length < 2) return res.status(400).json({ error: 'Kies minimaal 2 publieke bestanden (uit Content) voor de carousel. Er is niets geplaatst.' });
+      if (carouselHasVideo(carItems)) return res.status(400).json({ error: FB_CAROUSEL_VIDEO_MSG + ' Er is niets geplaatst.' });
+    }
+    let mediaUrl = null; let mediaType = 'image';
+    if (!isCarousel) {
+      if (!assetId) return res.status(400).json({ error: 'Instagram vereist een bestand. Kies er een. Er is niets geplaatst.' });
+      const asset = await withReadConnection(async (c) => (await c.query(
+        'SELECT url, resource_type, provider FROM marketing.assets WHERE id=$1 AND client_id=$2 AND workspace_id=$3',
+        [assetId, okClient, wsId]
+      )).rows[0]);
+      if (!asset) return res.status(404).json({ error: 'Gekozen bestand niet gevonden' });
+      if (asset.provider !== 'cloudinary' || !asset.url) return res.status(400).json({ error: 'Alleen bestanden met een publieke URL kunnen worden gepubliceerd' });
+      mediaUrl = asset.url;
+      mediaType = asset.resource_type === 'video' ? 'video' : 'image';
+    }
     const cap = (caption != null) ? String(caption) : '';
     const intg = { meta_ig_user_id: creds.igUserId, meta_page_id: creds.pageId };
     const pType = await postTypeOf(postId, wsId, okClient);
@@ -5897,7 +5954,13 @@ async function publishBothNow(req, res, wsId, okClient) {
     for (const ch of ['instagram', 'facebook']) {
       if (done[ch]) { skipped.push(ch); continue; }
       try {
-        results[ch] = await publishToMeta(intg, token, ch, mediaUrl, mediaType, cap, ch === 'instagram' ? igRoute : null, { postType: pType, coverUrl: ch === 'instagram' ? coverUrl : null });
+        if (isCarousel) {
+          results[ch] = ch === 'instagram'
+            ? await publishCarouselToInstagram(igRoute.igId, igRoute.token, carItems, cap, igRoute)
+            : await publishCarouselToFacebook(creds.pageId, token, carItems, cap);
+        } else {
+          results[ch] = await publishToMeta(intg, token, ch, mediaUrl, mediaType, cap, ch === 'instagram' ? igRoute : null, { postType: pType, coverUrl: ch === 'instagram' ? coverUrl : null });
+        }
         await markChannelPublished(postId, wsId, okClient, ch);
       } catch (e) {
         errors.push(CH_LABEL[ch] + ' mislukt: ' + friendlyPublishError(e.message, ch));
@@ -9477,8 +9540,14 @@ async function runScheduler() {
       const single = (post.publish_channel === 'facebook') ? 'facebook' : 'instagram';
       // Een story-reeks gaat alleen naar Instagram (ook als er 'beide' is gekozen).
       const isSeries = series && post.post_type === 'storyreeks';
-      const targets = (isSeries && isBoth) ? ['instagram'] : (isBoth ? ['instagram', 'facebook'] : [single]);
+      let targets = (isSeries && isBoth) ? ['instagram'] : (isBoth ? ['instagram', 'facebook'] : [single]);
       const errors = []; const warnings = []; let keepGuard = false;
+      // Carrousel met een video en Facebook als kanaal: helemaal niets plaatsen (ook niet op Instagram),
+      // met een duidelijke melding. De controle vooraf op het bord waarschuwt hier al voor.
+      if (hasType && post.post_type === 'carrousel' && targets.includes('facebook') && fbCarouselOn() && hasCar) {
+        const carCheck = await resolveCarouselAssets(post.workspace_id, post.client_id, post.carousel_asset_ids);
+        if (carouselHasVideo(carCheck)) { errors.push(FB_CAROUSEL_VIDEO_MSG + ' Er is niets geplaatst.'); targets = []; }
+      }
       for (const channel of targets) {
         // Al geplaatst op dit kanaal (eerdere poging of met de hand)? Dan niet nog eens.
         if (doneNow[channel]) continue;
@@ -9517,11 +9586,16 @@ async function runScheduler() {
               });
             }
           } else if (hasType && post.post_type === 'carrousel') {
-            // Carrousel: dezelfde route als "Nu publiceren". Alleen Instagram.
-            if (channel !== 'instagram') throw new Error('Een carrousel kan alleen naar Instagram, niet naar Facebook.');
+            // Carrousel: dezelfde route als "Nu publiceren". Instagram als carrousel, Facebook als bericht
+            // met meerdere foto's (alleen foto's).
+            if (channel !== 'instagram' && !fbCarouselOn()) throw new Error('Een carrousel kan alleen naar Instagram, niet naar Facebook.');
             const items = hasCar ? await resolveCarouselAssets(post.workspace_id, post.client_id, post.carousel_asset_ids) : [];
             if (items.length < 2) throw new Error('Een carrousel heeft minimaal 2 publieke bestanden nodig (kies ze in de post).');
-            await publishCarouselToInstagram(igRoute.igId, igRoute.token, items, caption, igRoute, { beforeCommit });
+            if (channel === 'instagram') await publishCarouselToInstagram(igRoute.igId, igRoute.token, items, caption, igRoute, { beforeCommit });
+            else {
+              if (!creds.pageId) throw new Error('Facebook Page ID ontbreekt in de koppelingen');
+              await publishCarouselToFacebook(creds.pageId, token, items, caption, { beforeCommit });
+            }
           } else {
             const pr = await publishToMeta({ meta_ig_user_id: creds.igUserId, meta_page_id: creds.pageId }, token, channel, mediaUrl, mediaType, caption, igRoute, { postType: hasType ? post.post_type : null, coverUrl: (channel === 'instagram' && post.reel_cover_url) ? post.reel_cover_url : null, beforeCommit });
             if (pr && pr.cover_warning) warnings.push('Geplaatst op Instagram, maar zonder eigen omslag (' + String(pr.cover_warning).slice(0, 200) + ').');

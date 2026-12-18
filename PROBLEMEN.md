@@ -31,6 +31,7 @@ Laatst bijgewerkt: 11 november 2026.
 ## P4. Nog niet echt getest bij Meta
 - **Video naar een Facebook-pagina** (`/videos` met `file_url`): eerste echte poging (december 2026) gaf "(#100) No permission to publish the video", terwijl een foto naar dezelfde pagina wel lukte (13 november). De code gebruikte de afgeschafte video-host `graph-video.facebook.com`; nu `graph.facebook.com` (Meta: "use the graph.facebook.com host ... when uploading videos"). Terugval: `MKT_FB_VIDEO_OLD_HOST=1`. **Controle:** dezelfde post opnieuw "Nu publiceren" (alleen Facebook wordt opnieuw geprobeerd) en kijken of de video op de pagina staat. Lukt het niet, dan zijn de volgende verdachten: de Meta-app in testmodus, of de rol (CREATE_CONTENT) van de persoon die gekoppeld heeft op de pagina.
 - **Omslag bij een Reel** (`cover_url`): alleen getest met nagebootste antwoorden.
+- **Carrousel naar Facebook** (bericht met meerdere foto's, december 2026): alleen getest met nagebootste antwoorden. **Controle:** een carrousel met alleen foto's op "Instagram en Facebook" plaatsen en kijken of op de pagina één bericht met alle foto's in de goede volgorde staat.
 - **Story-reeks** (11 november 2026): alleen getest met nagebootste antwoorden, inclusief de dagelijkse grens (`content_publishing_limit`).
 - **Volgende stap:** op een testaccount één video naar Facebook, één Reel met omslag en één story-reeks van 3 (met een video erin) plaatsen.
 - **Opgelost als:** beide staan goed online (video speelt af op de pagina; de omslag is zichtbaar in het profiel), of de melding is bekend en verwerkt.

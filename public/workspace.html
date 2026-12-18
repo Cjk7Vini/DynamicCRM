@@ -5737,6 +5737,7 @@ async function shareApprovalLink(){
 function copyShareLink(){var el=document.getElementById('shareLinkIn');if(!el)return;el.select();try{navigator.clipboard.writeText(el.value);el.nextElementSibling;}catch(e){document.execCommand('copy');}var b=event.target;var t=b.textContent;b.textContent='Gekopieerd';setTimeout(function(){b.textContent=t;},1400);}
 var PUBLISH_POST=null, PUBLISH_BOTH=false;
 // Keuze "Instagram en Facebook" alleen tonen als de server het ondersteunt (migratie 032).
+var PUBLISH_FB_CAR=false;
 function syncBothOption(sel){
   if(!sel)return; var has=null;
   for(var i=0;i<sel.options.length;i++){if(sel.options[i].value==='both'){has=sel.options[i];break;}}
@@ -5753,7 +5754,7 @@ async function openPublish(postId){
   try{
     var pr=await fetch('/api/mkt/clients/'+CURRENT_CLIENT.id+'/posts',{credentials:'include'}); var pd=await pr.json();
     var post=(pd.posts||[]).filter(function(x){return String(x.id)===String(postId);})[0];
-    PUBLISH_POST=post||{id:postId}; PUBLISH_BOTH=!!pd.publish_both; syncBothOption(document.getElementById('pubChannel'));
+    PUBLISH_POST=post||{id:postId}; PUBLISH_BOTH=!!pd.publish_both; PUBLISH_FB_CAR=!!pd.fb_carousel; syncBothOption(document.getElementById('pubChannel'));
     document.getElementById('pubCaption').value=post?((post.body||post.title)||''):'';
     // Het kanaal van de post overnemen (vroeger altijd Instagram, waardoor een post op
     // "Instagram en Facebook" alleen op Instagram kwam).
@@ -5768,10 +5769,12 @@ async function openPublish(postId){
     sel.innerHTML=opts;
     // Het beeld van de post alvast kiezen, zodat het niet opnieuw gekozen hoeft te worden.
     if(post&&post.asset_id){for(var oi=0;oi<sel.options.length;oi++){if(String(sel.options[oi].value)===String(post.asset_id)){sel.value=String(post.asset_id);break;}}}
-    // Carousel-post: alleen Instagram, geen los bestand kiezen.
+    // Carousel-post: geen los bestand kiezen. Kanaal kiezen kan als carrousels naar Facebook aanstaan
+    // (Facebook: bericht met meerdere foto's); een story-reeks blijft alleen Instagram.
     var isSer=!!(post&&post.post_type==='storyreeks');
     var isCar=!!(post&&(post.post_type==='carrousel'||isSer)&&Array.isArray(post.carousel_asset_ids)&&post.carousel_asset_ids.length>=2);
-    document.getElementById('pubChannelField').style.display=(isCar||isSer)?'none':'';
+    var carFb=isCar&&!isSer&&PUBLISH_FB_CAR;
+    document.getElementById('pubChannelField').style.display=((isCar&&!carFb)||isSer)?'none':'';
     document.getElementById('pubAssetField').style.display=(isCar||isSer)?'none':'';
     var capF=document.getElementById('pubCaption'); if(capF&&capF.parentNode)capF.parentNode.style.display=isSer?'none':'';
     var note=document.getElementById('pubCarouselNote');
@@ -5780,6 +5783,7 @@ async function openPublish(postId){
       var nS=Array.isArray(post.carousel_asset_ids)?post.carousel_asset_ids.length:0; var dS=Math.min(Number(post.story_done)||0,nS);
       note.textContent=nS<2?'Deze story-reeks heeft nog geen 2 bestanden. Kies ze eerst in de post.':('Story-reeks met '+nS+' stories. Ze worden een voor een op Instagram geplaatst, zonder tekst. Video\'s kunnen even verwerkt worden; dit kan een paar minuten duren.'+(dS>0?(' Al geplaatst: '+dS+' van '+nS+'. Alleen de rest wordt geplaatst.'):''));
     }
+    else if(isCar&&carFb){note.style.display='';note.textContent='Carrousel met '+post.carousel_asset_ids.length+' bestanden. Op Instagram als carrousel, op Facebook als één bericht met alle foto\'s. Zit er een video in, dan kan hij alleen naar Instagram.';}
     else if(isCar){document.getElementById('pubChannel').value='instagram';note.style.display='';note.textContent='Carousel met '+post.carousel_asset_ids.length+' bestanden. Wordt als 1 organische post op Instagram geplaatst. Video\'s kunnen even verwerkt worden.';}
     else{note.style.display='none';}
     pubChannelChanged();
@@ -5797,7 +5801,7 @@ async function publishNow(){
     if(!(Array.isArray(PUBLISH_POST.carousel_asset_ids)&&PUBLISH_POST.carousel_asset_ids.length>=2)){showMsg('publishMsg',false,'Een story-reeks heeft minimaal 2 bestanden nodig. Kies ze eerst in de post.');return;}
     body={channel:'instagram',caption:'',postId:PUBLISH_POST.id};
   } else if(isCar){
-    body={channel:'instagram',caption:caption,carouselAssetIds:PUBLISH_POST.carousel_asset_ids,postId:PUBLISH_POST.id};
+    body={channel:(PUBLISH_FB_CAR?document.getElementById('pubChannel').value:'instagram'),caption:caption,carouselAssetIds:PUBLISH_POST.carousel_asset_ids,postId:PUBLISH_POST.id};
   } else {
     var channel=document.getElementById('pubChannel').value;
     var assetId=document.getElementById('pubAsset').value;
@@ -5811,7 +5815,7 @@ async function publishNow(){
     if(r.ok&&d.success){
       var cw=d.cover_warning||(d.result&&d.result.cover_warning)||null;
       if(isSer){showMsg('publishMsg',true,(d.already?'Alle stories van deze reeks stonden al op Instagram.':('Story-reeks geplaatst op Instagram ('+((d.result&&d.result.count)||'')+' stories).')));setTimeout(function(){closePublish();loadPosts();},1800);btn.disabled=false;btn.textContent='Nu publiceren';return;}
-      showMsg('publishMsg',true,(isCar?'Carousel geplaatst op Instagram.':(d.both?'Gepubliceerd op Instagram en Facebook.':'Gepubliceerd.'))+' Post-ID: '+(d.result&&d.result.id||'-')+(cw?(' Let op: geplaatst op Instagram, maar zonder eigen omslag ('+cw+').'):''));
+      showMsg('publishMsg',true,(isCar?(d.both?'Carrousel geplaatst op Instagram en Facebook.':(body.channel==='facebook'?'Carrousel geplaatst op Facebook (bericht met meerdere foto\'s).':'Carousel geplaatst op Instagram.')):(d.both?'Gepubliceerd op Instagram en Facebook.':'Gepubliceerd.'))+' Post-ID: '+(d.result&&d.result.id||'-')+(cw?(' Let op: geplaatst op Instagram, maar zonder eigen omslag ('+cw+').'):''));
       // Met een waarschuwing blijft het venster open, zodat de melding gelezen kan worden.
       if(!cw)setTimeout(function(){closePublish();loadPosts();},1500); else loadPosts();
     }
