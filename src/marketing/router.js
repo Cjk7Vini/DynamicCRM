@@ -4878,33 +4878,100 @@ async function switchDeadClientToWorkspace(row, opts = {}) {
 // pagina en het Instagram-account echt en heeft toegang tot het advertentieaccount; alleen als het
 // token intussen niet veranderd is). Alleen eigenaar, manager of platform-admin.
 const PUBLISH_PERMS = ['pages_manage_posts', 'instagram_content_publish'];
+// Eén klant nakijken (en met apply overzetten naar de werkplek-login). Gebruikt door de knop per klant
+// en door de controle voor alle klanten. Geeft { code, body }; verandert alleen iets met apply.
+async function workspaceSwitchForClient(wsId, clientId, apply, wsInfo, opts = {}) {
+  const row = await withReadConnection(async (c) => (await c.query(
+    'SELECT client_id, workspace_id, meta_access_token, meta_page_id, meta_ig_user_id, meta_ad_account_id FROM marketing.client_integrations WHERE client_id=$1 AND workspace_id=$2',
+    [clientId, wsId]
+  )).rows[0]);
+  if (!row || !row.meta_access_token) return { code: 200, body: { success: true, already: true } };
+  const wi = wsInfo || await workspacePublishInfo(wsId);
+  if (!wi.token) return { code: 400, body: { error: 'De werkplek heeft nog geen Facebook-login. Koppel eerst bij Werkplek-koppeling. Er is niets aangepast.' } };
+  if (wi.err) return { code: 400, body: { error: 'De werkplek-login werkt niet (' + wi.err + '). Er is niets aangepast.' } };
+  if (wi.missing.length) return { code: 400, body: { error: 'De werkplek-login mist zelf ook ' + wi.missing.join(' en ') + '. Koppel eerst opnieuw bij Werkplek-koppeling. Er is niets aangepast.' } };
+  const cPerm = await tokenPermissions(decryptSecret(row.meta_access_token));
+  const clientMissing = cPerm.err ? null : PUBLISH_PERMS.filter((x) => !cPerm.granted.has(x));
+  // Alle klanten tegelijk: een eigen token dat werkt en alle posterechten heeft, blijft altijd staan.
+  if (opts.onlyIfNeeded && !cPerm.err && clientMissing.length === 0) return { code: 200, body: { success: true, not_needed: true } };
+  const r = await switchDeadClientToWorkspace(row, { dryRun: !apply });
+  if (!r.ok) return { code: 400, body: { error: 'Overstappen kan niet: ' + r.reason + '. Er is niets aangepast.', client_missing: clientMissing, client_token_error: cPerm.err || null } };
+  if (apply) console.log('[meta-use-workspace]', JSON.stringify({ workspace: wsId, client: clientId, checked: r.checked }));
+  return { code: 200, body: { success: true, applied: !!apply, checked: r.checked, client_missing: clientMissing, client_token_error: cPerm.err || null } };
+}
+async function workspacePublishInfo(wsId) {
+  const ws = await withReadConnection(async (c) => (await c.query(
+    'SELECT meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [wsId]
+  )).rows[0]);
+  const token = ws ? decryptSecret(ws.meta_access_token) : null;
+  if (!token) return { token: null, err: null, missing: PUBLISH_PERMS.slice() };
+  const p = await tokenPermissions(token);
+  if (p.err) return { token, err: p.err, missing: PUBLISH_PERMS.slice() };
+  return { token, err: null, missing: PUBLISH_PERMS.filter((x) => !p.granted.has(x)) };
+}
 router.post('/api/mkt/clients/:clientId/meta/use-workspace', requireMkt, async (req, res) => {
   try {
     if (!mktIsOwnerOrManager(req)) return res.status(403).json({ error: 'Alleen eigenaar of manager' });
     const wsId = req.session.mkt.workspaceId;
     const okClient = await clientInWorkspace(req.params.clientId, wsId);
     if (!okClient) return res.status(404).json({ error: 'Klant niet gevonden' });
-    const row = await withReadConnection(async (c) => (await c.query(
-      'SELECT client_id, workspace_id, meta_access_token, meta_page_id, meta_ig_user_id, meta_ad_account_id FROM marketing.client_integrations WHERE client_id=$1 AND workspace_id=$2',
-      [okClient, wsId]
-    )).rows[0]);
-    if (!row || !row.meta_access_token) return res.json({ success: true, already: true });
-    const ws = await withReadConnection(async (c) => (await c.query(
-      'SELECT meta_access_token FROM marketing.workspace_integrations WHERE workspace_id=$1', [wsId]
-    )).rows[0]);
-    const wsTok = ws ? decryptSecret(ws.meta_access_token) : null;
-    if (!wsTok) return res.status(400).json({ error: 'De werkplek heeft nog geen Facebook-login. Koppel eerst bij Werkplek-koppeling. Er is niets aangepast.' });
-    const wsPerm = await tokenPermissions(wsTok);
-    if (wsPerm.err) return res.status(400).json({ error: 'De werkplek-login werkt niet (' + wsPerm.err + '). Er is niets aangepast.' });
-    const wsMissing = PUBLISH_PERMS.filter((x) => !wsPerm.granted.has(x));
-    if (wsMissing.length) return res.status(400).json({ error: 'De werkplek-login mist zelf ook ' + wsMissing.join(' en ') + '. Koppel eerst opnieuw bij Werkplek-koppeling. Er is niets aangepast.' });
-    const cPerm = await tokenPermissions(decryptSecret(row.meta_access_token));
-    const clientMissing = cPerm.err ? null : PUBLISH_PERMS.filter((x) => !cPerm.granted.has(x));
-    const apply = !!(req.body && req.body.apply === true);
-    const r = await switchDeadClientToWorkspace(row, { dryRun: !apply });
-    if (!r.ok) return res.status(400).json({ error: 'Overstappen kan niet: ' + r.reason + '. Er is niets aangepast.', client_missing: clientMissing });
-    if (apply) console.log('[meta-use-workspace]', JSON.stringify({ workspace: wsId, client: okClient, checked: r.checked }));
-    res.json({ success: true, applied: apply, checked: r.checked, client_missing: clientMissing, client_token_error: cPerm.err || null });
+    const r = await workspaceSwitchForClient(wsId, okClient, !!(req.body && req.body.apply === true));
+    res.status(r.code).json(r.body);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Controle voor alle klanten van de werkplek: kan elke klant op Facebook en Instagram posten?
+// Alleen lezen. Per klant: welk token (eigen of werkplek), wat ontbreekt, en of overzetten kan.
+router.get('/api/mkt/meta/publish-check', requireMkt, async (req, res) => {
+  try {
+    if (!mktIsOwnerOrManager(req)) return res.status(403).json({ error: 'Alleen eigenaar of manager' });
+    const wsId = req.session.mkt.workspaceId;
+    const wi = await workspacePublishInfo(wsId);
+    const clients = await withReadConnection(async (c) => (await c.query(
+      `SELECT c.id, c.name, ci.meta_access_token, ci.meta_page_id, ci.meta_ig_user_id
+         FROM marketing.clients c
+         LEFT JOIN marketing.client_integrations ci ON ci.client_id = c.id AND ci.workspace_id = c.workspace_id
+        WHERE c.workspace_id=$1 AND COALESCE(c.archived, false) = false
+        ORDER BY c.name ASC`, [wsId]
+    )).rows);
+    const out = [];
+    for (const cl of clients) {
+      const item = { id: cl.id, name: cl.name, own_token: !!cl.meta_access_token, page: !!cl.meta_page_id, instagram: !!cl.meta_ig_user_id };
+      if (!cl.meta_access_token) {
+        if (!wi.token) { item.status = 'niet_mogelijk'; item.reason = 'De werkplek heeft nog geen Facebook-login. Koppel eerst bij Werkplek-koppeling.'; }
+        else if (wi.err) { item.status = 'niet_mogelijk'; item.reason = 'De werkplek-login werkt nu niet (' + wi.err + '). Probeer het later opnieuw.'; }
+        else if (wi.missing.length) { item.status = 'werkplek_mist'; item.missing = wi.missing; }
+        else item.status = 'ok';
+      } else {
+        const p = await tokenPermissions(decryptSecret(cl.meta_access_token));
+        item.missing = p.err ? null : PUBLISH_PERMS.filter((x) => !p.granted.has(x));
+        if (!p.err && !item.missing.length) item.status = 'ok';
+        else {
+          item.token_error = p.err || null;
+          const r = await workspaceSwitchForClient(wsId, cl.id, false, wi);
+          if (r.code === 200 && r.body.success && !r.body.already) { item.status = 'overzetten'; item.checked = r.body.checked; }
+          else { item.status = 'niet_mogelijk'; item.reason = r.body.error || null; }
+        }
+      }
+      out.push(item);
+    }
+    res.json({ success: true, workspace: { has_login: !!wi.token, error: wi.err, missing: wi.missing }, clients: out });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Alle gekozen klanten overzetten (zelfde controles per klant; een klant waarbij het niet kan blijft ongewijzigd).
+router.post('/api/mkt/meta/publish-fix', requireMkt, async (req, res) => {
+  try {
+    if (!mktIsOwnerOrManager(req)) return res.status(403).json({ error: 'Alleen eigenaar of manager' });
+    const wsId = req.session.mkt.workspaceId;
+    const ids = Array.isArray(req.body && req.body.client_ids) ? req.body.client_ids.slice(0, 200) : [];
+    const wi = await workspacePublishInfo(wsId);
+    const results = [];
+    for (const raw of ids) {
+      const okClient = await clientInWorkspace(raw, wsId);
+      if (!okClient) { results.push({ id: raw, ok: false, error: 'Klant niet gevonden' }); continue; }
+      const r = await workspaceSwitchForClient(wsId, okClient, true, wi, { onlyIfNeeded: true });
+      results.push({ id: okClient, ok: r.code === 200 && !!r.body.success, applied: !!r.body.applied, already: !!r.body.already, not_needed: !!r.body.not_needed, error: r.body.error || null });
+    }
+    res.json({ success: true, results });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

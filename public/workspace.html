@@ -585,6 +585,13 @@ input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 
 
           <div style="text-align:right;margin-top:8px"><button class="btn btn-primary" onclick="saveWsIntegrations()">Werkplek-koppeling opslaan</button></div>
         </div>
+        <div class="card" style="max-width:640px" id="pubCheckCard">
+          <div style="font-size:15px;font-weight:700;margin-bottom:4px">Kan elke klant posten?</div>
+          <p style="color:var(--muted);font-size:13px;margin-bottom:12px">Controleert per klant of posten op Facebook en Instagram kan. Een klant met een eigen, oud Facebook-token zonder posterechten kun je hier in één keer overzetten naar de werkplek-koppeling. Eerst wordt alles alleen gecontroleerd.</p>
+          <button class="btn btn-ghost" id="pubCheckBtn" onclick="pubCheckRun()">Controleer alle klanten</button>
+          <div id="pubCheckMsg" class="inline-msg" style="margin-top:12px"></div>
+          <div id="pubCheckBody" style="margin-top:12px"></div>
+        </div>
       </section>
 
       <!-- RAPPORTAGE (werkplek-breed, alleen seats) -->
@@ -4869,6 +4876,51 @@ async function useWorkspaceMeta(btn){
     else showMsg('intMsg',false,(a.d&&a.d.error)||'Overstappen is niet gelukt. Er is niets aangepast.');
   }catch(e){showMsg('intMsg',false,'Netwerkfout.');}
   finally{if(btn)btn.disabled=false;}
+}
+// ---- Kan elke klant posten? (werkplek-instellingen) ----
+var PUBCHK=null;
+function pubCheckLabel(c){
+  if(c.status==='ok')return '<span style="color:var(--ok);font-weight:700">Kan posten</span>'+(c.own_token?' <span style="color:var(--muted)">(eigen koppeling)</span>':' <span style="color:var(--muted)">(werkplek-koppeling)</span>');
+  if(c.status==='overzetten')return '<span style="color:var(--warn);font-weight:700">Mist '+esc((c.missing||[]).join(' en ')||'een geldige koppeling')+'</span><div style="font-size:12px;color:var(--muted)">Kan over naar de werkplek-koppeling (gecontroleerd: '+esc((c.checked||[]).join(', ')||'geen pagina of Instagram ingevuld')+')</div>';
+  if(c.status==='werkplek_mist')return '<span style="color:var(--err);font-weight:700">De werkplek-koppeling mist '+esc((c.missing||[]).join(' en '))+'</span><div style="font-size:12px;color:var(--muted)">Koppel opnieuw bij Werkplek-koppeling en vink alles aan.</div>';
+  return '<span style="color:var(--err);font-weight:700">Niet automatisch op te lossen</span><div style="font-size:12px;color:var(--muted)">'+esc(c.reason||c.token_error||'')+'</div>';
+}
+function pubCheckRender(){
+  var box=document.getElementById('pubCheckBody'); if(!box||!PUBCHK)return;
+  var cl=PUBCHK.clients||[], fix=cl.filter(function(c){return c.status==='overzetten';});
+  var h='';
+  if(PUBCHK.workspace&&!PUBCHK.workspace.has_login)h+='<div style="font-size:13px;color:var(--err);margin-bottom:10px">De werkplek heeft nog geen Facebook-login. Koppel eerst hierboven met Facebook.</div>';
+  h+='<div style="display:flex;flex-direction:column;gap:8px">'+cl.map(function(c){
+    return '<div style="border:1px solid var(--line);border-radius:10px;padding:9px 12px;font-size:13px"><div style="font-weight:700;margin-bottom:2px">'+esc(c.name)+'</div>'+pubCheckLabel(c)+(c.page?'':'<div style="font-size:12px;color:var(--muted)">Geen Facebook-pagina ingevuld bij deze klant.</div>')+'</div>';
+  }).join('')+'</div>';
+  if(fix.length)h+='<button class="btn btn-primary" id="pubFixBtn" style="margin-top:12px" onclick="pubCheckFix()">Zet '+fix.length+' klant'+(fix.length===1?'':'en')+' over naar de werkplek-koppeling</button>';
+  else if(cl.length)h+='<div style="font-size:13px;color:var(--muted);margin-top:10px">Er is niets om over te zetten.</div>';
+  box.innerHTML=h;
+}
+async function pubCheckRun(){
+  var btn=document.getElementById('pubCheckBtn'); if(btn){btn.disabled=true;btn.textContent='Bezig met controleren...';}
+  hideMsg('pubCheckMsg'); document.getElementById('pubCheckBody').innerHTML='';
+  try{
+    var r=await fetch('/api/mkt/meta/publish-check',{credentials:'include'}); var d=await r.json().catch(function(){return {};});
+    if(!r.ok||!d.success){showMsg('pubCheckMsg',false,(d&&d.error)||'Controleren is niet gelukt.');}
+    else{PUBCHK=d;pubCheckRender();}
+  }catch(e){showMsg('pubCheckMsg',false,'Netwerkfout.');}
+  if(btn){btn.disabled=false;btn.textContent='Controleer alle klanten';}
+}
+async function pubCheckFix(){
+  if(!PUBCHK)return;
+  var fix=(PUBCHK.clients||[]).filter(function(c){return c.status==='overzetten';});
+  if(!fix.length)return;
+  if(!confirm('Het eigen Facebook-token van deze klanten wordt weggehaald, zodat ze de werkplek-koppeling gebruiken:\n\n'+fix.map(function(c){return '- '+c.name;}).join('\n')+'\n\nPer klant wordt eerst opnieuw gecontroleerd; lukt dat niet, dan blijft die klant ongewijzigd. Doorgaan?'))return;
+  var btn=document.getElementById('pubFixBtn'); if(btn){btn.disabled=true;btn.textContent='Bezig...';}
+  try{
+    var r=await fetch('/api/mkt/meta/publish-fix',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({client_ids:fix.map(function(c){return c.id;})})});
+    var d=await r.json().catch(function(){return {};});
+    if(!r.ok||!d.success){showMsg('pubCheckMsg',false,(d&&d.error)||'Overzetten is niet gelukt.');if(btn){btn.disabled=false;}return;}
+    var ok=(d.results||[]).filter(function(x){return x.ok&&x.applied;}).length, bad=(d.results||[]).filter(function(x){return !x.ok;});
+    showMsg('pubCheckMsg',!bad.length,ok+' klant'+(ok===1?'':'en')+' overgezet.'+(bad.length?(' Niet gelukt bij '+bad.length+': '+bad.map(function(x){return x.error||'onbekend';}).join('; ')):''));
+    await pubCheckRun();
+  }catch(e){showMsg('pubCheckMsg',false,'Netwerkfout.');if(btn)btn.disabled=false;}
 }
 var _MQ_PAGES=[], _MQ_ADS=[], _MQ_IGS=[], _MQ_IG_HINT=null;
 async function metaDiscover(btn){
