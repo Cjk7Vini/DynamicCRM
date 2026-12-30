@@ -81,6 +81,12 @@
         #msg.success { background: #eaf6fc; color: #1c6a8f; border: 1px solid #bfe3f5; display: block; }
         footer { text-align: center; padding: 16px; font-size: 12px; color: #9fb8c6; margin-top: 8px; }
         @media (max-width: 640px) { .container { padding: 28px 22px 32px; } h1 { font-size: 21px; } }
+        /* Mobiel en tablet: invoervelden minimaal 16px, anders zoomt Safari op iPhone en iPad in bij het aantikken en blijft de pagina ingezoomd. */
+        @media (max-width: 1024px), (pointer: coarse) {
+            input, select, textarea { font-size: 16px !important; }
+        }
+        /* Lange woorden in de kop breken af op smalle schermen. */
+        h1, h2 { overflow-wrap: break-word; }
     </style>
 
     <!-- Meta Pixel -->
